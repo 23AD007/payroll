@@ -529,15 +529,15 @@ async function explain(body: any, user: AuthUser): Promise<HttpResponseInit> {
   if (!client) return json(200, { explanation: fallback, mode: 'deterministic-fallback' });
   try {
     const compact = {
-      employees: snapshot.employees,
-      attendance: snapshot.attendance.slice(0, 150),
-
-      historicalRows: [].slice(0, 50),
+      employeeCount: snapshot.employees.length,
+      attendanceCount: snapshot.attendance.length,
+      availableStatuses: attendanceStatuses,
+      policy: payrollPolicyVersion,
     };
     const completion = await client.chat.completions.create({
       model: process.env.AZURE_OPENAI_DEPLOYMENT!,
       messages: [
-        { role: 'system', content: 'You are StaffPay payroll history explainer. Use only the supplied saved records. Never invent employee, rate, date, amount, tax or legal facts. Clearly distinguish current attendance/payroll from historical Excel imports. Currency: INR. Explain calculation logic plainly.' },
+        { role: 'system', content: 'You are StaffPay payroll history explainer. Use the supplied aggregate information. Never invent employee, rate, date, amount, tax or legal facts. Currency: INR. Explain calculation logic plainly.' },
         { role: 'user', content: `Question: ${question}\n\nStaffPay records (JSON): ${JSON.stringify(compact)}` },
       ],
       max_tokens: 900,
@@ -545,16 +545,11 @@ async function explain(body: any, user: AuthUser): Promise<HttpResponseInit> {
     });
     const explanation = completion.choices[0]?.message?.content || fallback;
     return json(200, { explanation, mode: 'azure-openai' });
-  } catch (error) {
-    contextFreeLog('Azure OpenAI explainer failed; returning deterministic summary.', error);
+  } catch {
+    console.error('Azure OpenAI explainer failed; returning deterministic summary.');
     return json(200, { explanation: fallback, mode: 'deterministic-fallback' });
   }
 }
-function contextFreeLog(message: string, error: unknown) {
-  // Avoid logging any payroll payload or employee data.
-  console.error(message, error instanceof Error ? error.message : 'unknown error');
-}
-
 async function dispatch(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
   const url = new URL(request.url);
   let path = url.pathname.replace(/^\/api\/?/i, '').replace(/\/$/, '');
