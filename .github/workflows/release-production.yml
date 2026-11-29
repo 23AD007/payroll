@@ -1,0 +1,51 @@
+name: Release StaffPay to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      recovery_reference:
+        description: 'Verified Azure SQL restore point and release ticket'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify recovery reference
+        env:
+          RECOVERY_REFERENCE: ${{ inputs.recovery_reference }}
+        run: test -n "$RECOVERY_REFERENCE"
+      - run: npm ci
+      - run: npm ci --prefix api
+      - run: npx --no-install tsc --noEmit
+      - run: npm run build
+      - run: npm --prefix api run build
+      - run: npm run check:azure
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ vars.STAFFPAY_PRODUCTION_FUNCTION_APP }}
+          package: './api'
+          respect-funcignore: true
+      - uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_PRODUCTION_TOKEN }}
+          action: upload
+          app_location: 'dist'
+          api_location: ''
+          skip_app_build: true

@@ -23,7 +23,7 @@ jobs:
       - name: Install and build Function App
         working-directory: api
         run: |
-          npm install
+          npm ci
           npm run build
       - name: Sign in to Azure with GitHub OIDC
         uses: azure/login@v2

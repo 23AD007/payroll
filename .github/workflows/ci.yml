@@ -1,0 +1,28 @@
+name: StaffPay CI
+
+on:
+  pull_request:
+  push:
+    branches: [feature/payroll-integration]
+
+permissions:
+  contents: read
+
+jobs:
+  web-and-api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            api/package-lock.json
+      - run: npm ci
+      - run: npm ci --prefix api
+      - run: npx --no-install tsc --noEmit
+      - run: npm run build
+      - run: npm --prefix api run build
+      - run: npm run check:azure

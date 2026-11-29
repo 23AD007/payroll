@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: '24'
       - name: Install frontend dependencies
-        run: npm install
+        run: npm ci
       - name: Build StaffPay frontend
         run: npm run build
       - name: Deploy to Azure Static Web Apps staging

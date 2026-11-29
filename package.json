@@ -8,14 +8,13 @@
     "build": "vite build",
     "preview": "vite preview",
     "check:source": "node scripts/check-source.mjs",
-    "test:migration": "node --test tests/*.test.mjs",
-    "check:azure": "node scripts/check-source.mjs && node scripts/check-typescript-syntax.mjs && node --test tests/*.test.mjs && node --check scripts/import-appdeploy-snapshot.mjs"
+    "test:migration": "npm --prefix api run build && node --test tests/*.test.mjs",
+    "check:azure": "npm --prefix api run build && node scripts/check-source.mjs && node scripts/check-typescript-syntax.mjs && node --test tests/*.test.mjs && node --check scripts/import-appdeploy-snapshot.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "xlsx": "^0.18.5"
+    "react-dom": "^19.0.0"
   },
   "optionalDependencies": {
     "@rollup/rollup-linux-x64-gnu": "^4.0.0"
