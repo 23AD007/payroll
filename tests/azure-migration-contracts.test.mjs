@@ -12,7 +12,7 @@ test('Azure Functions keeps the core StaffPay route contract', async () => {
   for (const route of [
     "path === 'auth/me'", "path === 'payroll'", "path === 'employees'",
     "path === 'rates'", "path === 'attendance'", "path === 'production'",
-    "path === 'import/historical'", "path === 'explain'", "path === 'admin/users'"
+    "path.startsWith('import/')", "path === 'workplaces'", "path === 'dashboard'", "path === 'payments'", "path === 'explain'", "path === 'admin/users'"
   ]) assert.ok(api.includes(route), `Missing route contract ${route}`);
 });
 

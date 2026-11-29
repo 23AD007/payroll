@@ -1,3 +1,9 @@
+import { resolveRate } from './domain/payroll/rate-resolver.js';
+import { verifyMobileBearer } from './middleware/mobile-auth.js';
+import { allocatePayment, paymentBalance } from './domain/payroll/payment-calculator.js';
+import { attendanceStatuses, requiresWorkplace, requiresWorkItems, payrollPolicyVersion, type AttendanceStatus } from './domain/payroll/attendance-rules.js';
+import { workItemEarnings, dailyEarnings } from './domain/payroll/payroll-calculator.js';
+import { centsToSql, formatCents, scaledDecimal } from './domain/payroll/money.js';
 import { app, HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';
 import sql from 'mssql';
 import { AzureOpenAI } from 'openai';
@@ -75,7 +81,7 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 function dateOnly(value: unknown): string | null {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  if (typeof value !== 'string' || value.startsWith('0000') || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const parsed = new Date(`${value}T00:00:00.000Z`);
   return Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value ? null : value;
 }
@@ -118,18 +124,19 @@ async function userForPrincipal(principal: ClientPrincipal): Promise<AuthUser | 
       AND LOWER(IdentityProvider) IN (LOWER(@provider), 'aad', 'azureactivedirectory')
   `);
   const row = result.recordset[0];
-  if (!row || !STAFF_ROLES.includes(row.RoleName)) return null;
+  if (!row || !STAFF_ROLES.includes(row.RoleName) || (row.ExternalUserId && row.ExternalUserId !== principal.userId)) return null;
 
-  if (!row.ExternalUserId || row.ExternalUserId !== principal.userId) {
+  if (!row.ExternalUserId) {
     const update = db.request();
     update.input('id', sql.UniqueIdentifier, row.AppUserId);
     update.input('externalId', sql.NVarChar(200), principal.userId);
     update.input('provider', sql.NVarChar(40), principal.identityProvider || 'aad');
-    await update.query(`
+    const linked = await update.query(`
       UPDATE StaffPay.AppUsers
       SET ExternalUserId = @externalId, IdentityProvider = @provider, UpdatedAtUtc = SYSUTCDATETIME()
-      WHERE AppUserId = @id
+      WHERE AppUserId = @id AND ExternalUserId IS NULL
     `);
+    if (!linked.rowsAffected[0]) return null;
   }
   return {
     id: row.AppUserId,
@@ -140,11 +147,22 @@ async function userForPrincipal(principal: ClientPrincipal): Promise<AuthUser | 
     identityProvider: principal.identityProvider,
   };
 }
+async function resolveUser(request: HttpRequest): Promise<AuthUser | null> {
+  if (!new URL(request.url).pathname.match(/^\/api\/mobile\//i)) {
+    const principal = parsePrincipal(request);
+    return principal ? userForPrincipal(principal) : null;
+  }
+  const oid = await verifyMobileBearer(request.headers.get("authorization"));
+  if (!oid) return null;
+  const result = await (await pool()).request().input("oid", sql.UniqueIdentifier, oid).query(
+    "SELECT AppUserId AS id, Email AS email, DisplayName AS displayName, RoleName AS role FROM StaffPay.AppUsers WHERE MobileEntraObjectId=@oid AND IsActive=1");
+  const row = result.recordset[0];
+  return row ? { ...row, externalUserId: oid, identityProvider: "aad" } : null;
+}
+
 async function authorize(request: HttpRequest, allowed: StaffRole[]): Promise<AuthUser | HttpResponseInit> {
-  const principal = parsePrincipal(request);
-  if (!principal) return fail(401, 'Sign in with your Microsoft work account to continue.');
-  const user = await userForPrincipal(principal);
-  if (!user) return fail(403, 'Your Microsoft account does not have an active StaffPay role. Ask a StaffPay administrator to grant access.');
+  const user = await resolveUser(request);
+  if (!user) return fail(401, 'Sign in with an authorized Microsoft work account.');
   if (!allowed.includes(user.role)) return fail(403, 'Your StaffPay role does not allow this action.');
   return user;
 }
@@ -164,16 +182,14 @@ function responseUser(user: AuthUser) {
 
 async function getSnapshot(user: AuthUser) {
   const db = await pool();
-  const [employees, rates, attendance, lines, production, imports, historical] = await Promise.all([
-    db.request().query(`SELECT e.EmployeeId AS id, e.EmployeeCode AS employeeCode, e.FullName AS name, e.Department AS department, e.IsActive AS active,
+  const [employees, rates, attendance, lines, workplaces] = await Promise.all([
+    db.request().query(`SELECT e.EmployeeId AS id, e.EmployeeCode AS employeeCode, e.FullName AS name, e.Department AS department, e.IsActive AS active, m.Barcode AS barcode,
       ${user.role === 'ADMIN' || user.role === 'PAYROLL' ? `b.AccountHolderName, b.BankName, b.AccountNumberLast4, b.IFSCCode, b.BranchName, b.UpiId` : `CAST(NULL AS nvarchar(100)) AS AccountHolderName, CAST(NULL AS nvarchar(100)) AS BankName, CAST(NULL AS char(4)) AS AccountNumberLast4, CAST(NULL AS nvarchar(11)) AS IFSCCode, CAST(NULL AS nvarchar(100)) AS BranchName, CAST(NULL AS nvarchar(100)) AS UpiId`}
-      FROM StaffPay.Employees e LEFT JOIN StaffPay.EmployeeBankDetails b ON b.EmployeeId=e.EmployeeId ORDER BY e.FullName`),
+      FROM StaffPay.Employees e LEFT JOIN StaffPay.EmployeeBankDetails b ON b.EmployeeId=e.EmployeeId LEFT JOIN StaffPay.EmployeeBarcodeMappings m ON m.EmployeeId=e.EmployeeId ORDER BY e.FullName`),
     db.request().query(`SELECT r.WorkRateId AS id, r.WorkTypeId AS workTypeId, w.Name AS name, r.RateAmount AS amount, r.Unit AS unit, CONVERT(char(10),r.EffectiveFrom,23) AS effectiveFrom, CONVERT(char(10),r.EffectiveTo,23) AS effectiveTo FROM StaffPay.WorkRates r JOIN StaffPay.WorkTypes w ON w.WorkTypeId=r.WorkTypeId WHERE r.IsActive=1 AND w.IsActive=1 ORDER BY w.Name,r.EffectiveFrom DESC`),
-    db.request().query(`SELECT AttendanceId AS id, EmployeeId AS employeeId, CONVERT(char(10),AttendanceDate,23) AS date, Status AS status, TotalAmount AS total, Notes AS notes, CreatedAtUtc AS createdAt FROM StaffPay.Attendance ORDER BY AttendanceDate DESC`),
+    db.request().query(`SELECT AttendanceId AS id, EmployeeId AS employeeId, CONVERT(char(10),AttendanceDate,23) AS date, Status AS status, TotalAmount AS total, Notes AS notes, CreatedAtUtc AS createdAt, WorkLocationId AS workplaceId, WorkLocationNameSnapshot AS workplaceName FROM StaffPay.Attendance ORDER BY AttendanceDate DESC`),
     db.request().query(`SELECT AttendanceWorkItemId AS id, AttendanceId AS attendanceId, WorkRateId AS rateId, WorkTypeId AS workTypeId, WorkTypeNameSnapshot AS name, RateAtTime AS amount, UnitAtTime AS unit, Quantity AS quantity, LineAmount AS subtotal FROM StaffPay.AttendanceWorkItems`),
-    db.request().query(`SELECT ProductionId AS id, CONVERT(char(10),ProductionDate,23) AS date, ItemName AS itemName, Unit AS unit, Quantity AS quantity, Notes AS notes, CreatedAtUtc AS createdAt FROM StaffPay.DailyProduction ORDER BY ProductionDate DESC`),
-    db.request().query(`SELECT ImportBatchId AS id, FileName AS fileName, RowCount AS rowCount, SkippedDuplicates AS skippedDuplicates, ImportStatus AS status, CreatedAtUtc AS createdAt FROM StaffPay.HistoricalImportBatches ORDER BY CreatedAtUtc DESC`),
-    db.request().query(`SELECT TOP (250) HistoricalRecordId AS id, ImportBatchId AS importBatchId, SourceFile AS sourceFile, SheetName AS sheetName, RowNumber AS rowNumber, RawDataJson AS rawDataJson, NormalizedDataJson AS normalizedDataJson, DataStatus AS dataStatus, MissingFieldsJson AS missingFieldsJson FROM StaffPay.HistoricalRecords ORDER BY CreatedAtUtc DESC`),
+    db.request().query('SELECT WorkLocationId AS id, Name AS name, IsActive AS active FROM StaffPay.WorkLocations ORDER BY Name'),
   ]);
   const workByAttendance = new Map<string, unknown[]>();
   for (const line of lines.recordset) {
@@ -184,21 +200,14 @@ async function getSnapshot(user: AuthUser) {
   return {
     employees: employees.recordset.map((row: any) => ({
       id: row.id, employeeCode: row.employeeCode, name: row.name, department: row.department,
-      active: row.active,
+      active: row.active, barcode: row.barcode,
       bankDetails: [row.AccountHolderName,row.BankName,row.AccountNumberLast4,row.IFSCCode,row.BranchName,row.UpiId].some(Boolean)
         ? { accountHolderName: row.AccountHolderName || '', bankName: row.BankName || '', accountNumberLast4: row.AccountNumberLast4 || '', ifscCode: row.IFSCCode || '', branchName: row.BranchName || '', upiId: row.UpiId || '' }
         : null,
     })),
     rates: rates.recordset,
     attendance: attendance.recordset.map((row: any) => ({ ...row, workItems: workByAttendance.get(row.id) || [] })),
-    production: production.recordset,
-    imports: imports.recordset,
-    historicalRecords: historical.recordset.map((row: any) => ({
-      id: row.id, importBatchId: row.importBatchId, sourceFile: row.sourceFile,
-      sheetName: row.sheetName, rowNumber: row.rowNumber,
-      rawData: JSON.parse(row.rawDataJson), normalizedData: JSON.parse(row.normalizedDataJson),
-      dataStatus: row.dataStatus, missingFields: JSON.parse(row.missingFieldsJson),
-    })),
+    workplaces: workplaces.recordset,
   };
 }
 
@@ -219,14 +228,13 @@ async function getRoles(request: HttpRequest, context: InvocationContext): Promi
     const role = result.recordset[0]?.RoleName;
     return json(200, { roles: role && STAFF_ROLES.includes(role) ? [role.toLowerCase()] : [] });
   } catch (error) {
-    context.error('Entra role lookup failed', error);
+    context.error('Entra role lookup failed', { invocationId: context.invocationId });
     return json(200, { roles: [] });
   }
 }
 
-async function audit(user: AuthUser, action: string, entity: string, entityId?: string, details?: unknown) {
-  const db = await pool();
-  const req = db.request();
+async function audit(user: AuthUser, action: string, entity: string, entityId?: string, details?: unknown, tx?: sql.Transaction) {
+  const req = tx ? new sql.Request(tx) : (await pool()).request();
   req.input('email', sql.NVarChar(320), user.email);
   req.input('externalId', sql.NVarChar(200), user.externalUserId);
   req.input('action', sql.NVarChar(100), action);
@@ -258,17 +266,17 @@ async function createEmployee(body: any, user: AuthUser): Promise<HttpResponseIn
 
 async function addRate(body: any, user: AuthUser): Promise<HttpResponseInit> {
   const name = str(body?.name, 100);
-  const amount = Number(body?.amount);
+  const amount = typeof body?.amount === 'string' || typeof body?.amount === 'number' ? String(body.amount) : '';
   const unit = str(body?.unit, 20);
-  const effectiveFrom = dateOnly(body?.effectiveFrom) || new Date().toISOString().slice(0, 10);
-  if (!name || !Number.isFinite(amount) || amount < 0 || !['shift','hour','piece','day','task'].includes(unit)) return fail(400, 'Provide a valid work type, rate and supported unit.');
+  const effectiveFrom = dateOnly(body?.effectiveFrom);
+  if (!name || !effectiveFrom || !/^\d{1,16}(?:\.\d{1,2})?$/.test(amount) || !['shift','hour','piece','day','task'].includes(unit)) return fail(400, 'Provide a valid work type, rate and supported unit.');
   const db = await pool();
   const tx = new sql.Transaction(db);
   await tx.begin();
   try {
     const find = new sql.Request(tx);
     find.input('name', sql.NVarChar(100), name);
-    let workType = await find.query<{ WorkTypeId: string }>(`SELECT TOP(1) WorkTypeId FROM StaffPay.WorkTypes WHERE Name=@name`);
+    let workType = await find.query<{ WorkTypeId: string }>(`SELECT TOP(1) WorkTypeId FROM StaffPay.WorkTypes WITH (UPDLOCK,HOLDLOCK) WHERE Name=@name`);
     let workTypeId = workType.recordset[0]?.WorkTypeId;
     if (!workTypeId) {
       const addType = new sql.Request(tx);
@@ -293,22 +301,15 @@ async function addRate(body: any, user: AuthUser): Promise<HttpResponseInit> {
     closePrior.input('typeId', sql.UniqueIdentifier, workTypeId);
     closePrior.input('from', sql.Date, effectiveFrom);
     await closePrior.query(`UPDATE StaffPay.WorkRates SET EffectiveTo=DATEADD(day,-1,@from) WHERE WorkTypeId=@typeId AND EffectiveFrom<@from AND (EffectiveTo IS NULL OR EffectiveTo>=@from)`);
-    if (endDate) {
-      const closeNew = new sql.Request(tx);
-      closeNew.input('typeId', sql.UniqueIdentifier, workTypeId);
-      closeNew.input('from', sql.Date, effectiveFrom);
-      closeNew.input('to', sql.Date, endDate.toISOString().slice(0,10));
-      await closeNew.query(`UPDATE StaffPay.WorkRates SET EffectiveTo=DATEADD(day,-1,@from) WHERE WorkTypeId=@typeId AND EffectiveFrom<@from AND (EffectiveTo IS NULL OR EffectiveTo>=@from)`);
-    }
     const ins = new sql.Request(tx);
     ins.input('typeId', sql.UniqueIdentifier, workTypeId);
-    ins.input('amount', sql.Decimal(18,2), amount);
+    ins.input('amount', sql.VarChar(30), amount);
     ins.input('unit', sql.NVarChar(20), unit);
     ins.input('from', sql.Date, effectiveFrom);
     ins.input('to', sql.Date, endDate ? endDate.toISOString().slice(0,10) : null);
-    const saved = await ins.query(`INSERT INTO StaffPay.WorkRates(WorkTypeId,RateAmount,Unit,EffectiveFrom,EffectiveTo,IsActive) OUTPUT inserted.WorkRateId AS id, inserted.WorkTypeId AS workTypeId, inserted.RateAmount AS amount, inserted.Unit AS unit, CONVERT(char(10),inserted.EffectiveFrom,23) AS effectiveFrom VALUES(@typeId,@amount,@unit,@from,@to,1)`);
+    const saved = await ins.query(`INSERT INTO StaffPay.WorkRates(WorkTypeId,RateAmount,Unit,EffectiveFrom,EffectiveTo,IsActive) OUTPUT inserted.WorkRateId AS id, inserted.WorkTypeId AS workTypeId, inserted.RateAmount AS amount, inserted.Unit AS unit, CONVERT(char(10),inserted.EffectiveFrom,23) AS effectiveFrom VALUES(@typeId,CONVERT(decimal(18,2),@amount),@unit,@from,@to,1)`);
+    await audit(user, 'WORK_RATE_CREATE', 'WorkRate', saved.recordset[0].id, { name, amount, unit, effectiveFrom }, tx);
     await tx.commit();
-    await audit(user, 'WORK_RATE_CREATE', 'WorkRate', saved.recordset[0].id, { name, amount, unit, effectiveFrom });
     return json(201, { ...saved.recordset[0], name });
   } catch (error) {
     await tx.rollback();
@@ -319,50 +320,69 @@ async function addRate(body: any, user: AuthUser): Promise<HttpResponseInit> {
 async function recordAttendance(body: any, user: AuthUser): Promise<HttpResponseInit> {
   const employeeId = dbGuid(body?.employeeId);
   const date = dateOnly(body?.date);
-  const status = str(body?.status, 20);
+  const status = str(body?.status, 20) as AttendanceStatus;
   const notes = str(body?.notes, 500);
+  if (body?.workItems != null && !Array.isArray(body.workItems)) return fail(400, 'Work items must be an array.');
   const items = Array.isArray(body?.workItems) ? body.workItems : [];
-  const allowedStatuses = ['Present','Half day','Absent','Paid leave','Unpaid leave'];
-  if (!employeeId || !date || !allowedStatuses.includes(status)) return fail(400, 'Employee, date and valid attendance status are required.');
-  if (!['Absent','Unpaid leave'].includes(status) && items.length === 0) return fail(400, 'Add at least one rated work item for paid attendance.');
-  if (items.length > 50) return fail(400, 'A daily attendance record can contain at most 50 work types.');
-
+  const workplaceId = dbGuid(body?.workplaceId);
+  const requestId = dbGuid(body?.requestId);
+  if (!employeeId || !date || !attendanceStatuses.includes(status)) return fail(400, 'Employee, date and valid attendance status are required.');
+  if (body?.requestId != null && !requestId) return fail(400, 'Invalid request ID.');
+  if (requiresWorkplace(status) ? !workplaceId : body?.workplaceId != null) return fail(400, 'Workplace is required for worked attendance only.');
+  if (requiresWorkItems(status) ? !items.length : items.length > 0) return fail(400, 'Work items are required for paid attendance only.');
+  if (items.length > 50) return fail(400, 'At most 50 work types are allowed.');
+  const hash = createHash('sha256').update(JSON.stringify([user.id,employeeId,date,status,workplaceId,notes,items.map((item: any) => [item?.rateId,item?.quantity])])).digest('hex');
   const db = await pool();
   const tx = new sql.Transaction(db);
   await tx.begin();
   try {
+    if (requestId) {
+      const previous = await new sql.Request(tx).input('id', sql.UniqueIdentifier, requestId).query(
+        'SELECT AttendanceId AS id, ClientPayloadHash AS hash, CONVERT(varchar(30),TotalAmount) AS total FROM StaffPay.Attendance WITH (UPDLOCK,HOLDLOCK) WHERE ClientRequestId=@id');
+      const saved = previous.recordset[0];
+      if (saved) {
+        await tx.rollback();
+        return saved.hash === hash ? json(200, { id: saved.id, total: saved.total }) : fail(409, 'Request ID has already been used.');
+      }
+    }
+    let workplaceName: string | null = null;
+    if (workplaceId) {
+      const location = await new sql.Request(tx).input('id', sql.UniqueIdentifier, workplaceId).query(
+        'SELECT Name FROM StaffPay.WorkLocations WITH (HOLDLOCK) WHERE WorkLocationId=@id AND IsActive=1');
+      workplaceName = location.recordset[0]?.Name ?? null;
+      if (!workplaceName) { await tx.rollback(); return fail(409, 'Workplace is inactive or unavailable.'); }
+    }
     const employeeCheck = new sql.Request(tx);
     employeeCheck.input('employeeId', sql.UniqueIdentifier, employeeId);
-    const employee = await employeeCheck.query(`SELECT EmployeeId FROM StaffPay.Employees WHERE EmployeeId=@employeeId AND IsActive=1`);
+    const employee = await employeeCheck.query(`SELECT EmployeeId FROM StaffPay.Employees WITH (HOLDLOCK) WHERE EmployeeId=@employeeId AND IsActive=1`);
     if (!employee.recordset.length) { await tx.rollback(); return fail(404, 'Employee does not exist or is inactive.'); }
 
-    const resolved: Array<{rateId:string;typeId:string;name:string;amount:number;unit:string;quantity:number;subtotal:number}> = [];
+    const resolved: Array<{rateId:string;typeId:string;name:string;amount:string;unit:string;quantity:string;subtotal:bigint}> = [];
     for (const item of items) {
       const rateId = dbGuid(item?.rateId);
-      const quantity = Number(item?.quantity);
-      if (!rateId || !Number.isFinite(quantity) || quantity <= 0 || quantity > 10000) { await tx.rollback(); return fail(400, 'A work item has an invalid rate or quantity.'); }
-      const rateRequest = new sql.Request(tx);
-      rateRequest.input('rateId', sql.UniqueIdentifier, rateId);
-      rateRequest.input('workDate', sql.Date, date);
-      const rateResult = await rateRequest.query<{WorkRateId:string;WorkTypeId:string;Name:string;RateAmount:number;Unit:string}>(`
-        SELECT TOP(1) r.WorkRateId,r.WorkTypeId,w.Name,r.RateAmount,r.Unit
-        FROM StaffPay.WorkRates r JOIN StaffPay.WorkTypes w ON w.WorkTypeId=r.WorkTypeId
-        WHERE r.WorkRateId=@rateId AND r.IsActive=1 AND w.IsActive=1 AND r.EffectiveFrom<=@workDate AND (r.EffectiveTo IS NULL OR r.EffectiveTo>=@workDate)
-      `);
-      const rate = rateResult.recordset[0];
-      if (!rate) { await tx.rollback(); return fail(400, 'No configured rate is effective for the selected work date.'); }
-      const subtotal = Math.round(rate.RateAmount * quantity * 100) / 100;
-      resolved.push({ rateId: rate.WorkRateId, typeId: rate.WorkTypeId, name: rate.Name, amount: rate.RateAmount, unit: rate.Unit, quantity, subtotal });
+      const quantity = String(item?.quantity);
+      const supportedQuantity = /^\d{1,5}(?:\.\d{1,4})?$/.test(quantity) && scaledDecimal(quantity, 4) > 0n && scaledDecimal(quantity, 4) <= 100000000n;
+      if (!rateId || !supportedQuantity) { await tx.rollback(); return fail(400, 'A work item has an invalid rate or quantity.'); }
+      const rate = await resolveRate(tx, rateId, date);
+      if (!rate) { await tx.rollback(); return fail(409, 'No configured rate is effective for the selected work date.'); }
+      if (resolved.some(line => line.typeId === rate.typeId)) { await tx.rollback(); return fail(400, 'Each work type can appear only once.'); }
+      const subtotal = workItemEarnings(rate.amount, quantity);
+      resolved.push({ ...rate, quantity, subtotal });
     }
-    const subtotal = resolved.reduce((sum, item) => sum + item.subtotal, 0);
-    const total = ['Absent','Unpaid leave'].includes(status) ? 0 : Math.round(subtotal * (status === 'Half day' ? 0.5 : 1) * 100) / 100;
+    const total = centsToSql(dailyEarnings(resolved, status));
+    for (const item of resolved) centsToSql(item.subtotal);
     const insert = new sql.Request(tx);
     insert.input('employeeId', sql.UniqueIdentifier, employeeId);
     insert.input('date', sql.Date, date);
     insert.input('status', sql.NVarChar(20), status);
     insert.input('notes', sql.NVarChar(500), notes || null);
-    insert.input('total', sql.Decimal(18,2), total);
-    const attendance = await insert.query<{AttendanceId:string}>(`INSERT INTO StaffPay.Attendance(EmployeeId,AttendanceDate,Status,Notes,TotalAmount) OUTPUT inserted.AttendanceId VALUES(@employeeId,@date,@status,@notes,@total)`);
+    insert.input('total', sql.VarChar(30), total);
+    insert.input('workplaceId', sql.UniqueIdentifier, workplaceId);
+    insert.input('workplaceName', sql.NVarChar(100), workplaceName);
+    insert.input('requestId', sql.UniqueIdentifier, requestId);
+    insert.input('hash', sql.Char(64), requestId ? hash : null);
+    insert.input('policy', sql.NVarChar(40), payrollPolicyVersion);
+    const attendance = await insert.query<{AttendanceId:string}>(`INSERT INTO StaffPay.Attendance(EmployeeId,AttendanceDate,Status,Notes,TotalAmount,WorkLocationId,WorkLocationNameSnapshot,ClientRequestId,ClientPayloadHash,PayrollPolicyVersion) OUTPUT inserted.AttendanceId VALUES(@employeeId,@date,@status,@notes,CONVERT(decimal(18,2),@total),@workplaceId,@workplaceName,@requestId,@hash,@policy)`);
     const attendanceId = attendance.recordset[0].AttendanceId;
     for (const item of resolved) {
       const line = new sql.Request(tx);
@@ -370,17 +390,18 @@ async function recordAttendance(body: any, user: AuthUser): Promise<HttpResponse
       line.input('typeId', sql.UniqueIdentifier, item.typeId);
       line.input('rateId', sql.UniqueIdentifier, item.rateId);
       line.input('name', sql.NVarChar(100), item.name);
-      line.input('rate', sql.Decimal(18,2), item.amount);
+      line.input('rate', sql.VarChar(30), item.amount);
       line.input('unit', sql.NVarChar(20), item.unit);
-      line.input('qty', sql.Decimal(18,4), item.quantity);
-      line.input('amount', sql.Decimal(18,2), item.subtotal);
-      await line.query(`INSERT INTO StaffPay.AttendanceWorkItems(AttendanceId,WorkTypeId,WorkRateId,WorkTypeNameSnapshot,RateAtTime,UnitAtTime,Quantity,LineAmount) VALUES(@attendanceId,@typeId,@rateId,@name,@rate,@unit,@qty,@amount)`);
+      line.input('qty', sql.VarChar(30), item.quantity);
+      line.input('amount', sql.VarChar(30), centsToSql(item.subtotal));
+      await line.query(`INSERT INTO StaffPay.AttendanceWorkItems(AttendanceId,WorkTypeId,WorkRateId,WorkTypeNameSnapshot,RateAtTime,UnitAtTime,Quantity,LineAmount) VALUES(@attendanceId,@typeId,@rateId,@name,CONVERT(decimal(18,2),@rate),@unit,CONVERT(decimal(18,4),@qty),CONVERT(decimal(18,2),@amount))`);
     }
+    await audit(user, 'ATTENDANCE_CREATE', 'Attendance', attendanceId, { employeeId, date, status, total, workplaceId, payrollPolicyVersion }, tx);
     await tx.commit();
-    await audit(user, 'ATTENDANCE_CREATE', 'Attendance', attendanceId, { employeeId, date, status, total });
-    return json(201, { id: attendanceId, employeeId, date, status, workItems: resolved.map(item => ({ rateId: item.rateId, workTypeId: item.typeId, name: item.name, amount: item.amount, unit: item.unit, quantity: item.quantity, subtotal: item.subtotal })), total, notes });
+    return json(201, { id: attendanceId, employeeId, date, status, workItems: resolved.map(item => ({ rateId: item.rateId, workTypeId: item.typeId, name: item.name, amount: item.amount, unit: item.unit, quantity: item.quantity, subtotal: centsToSql(item.subtotal) })), total, notes, workplaceId, workplaceName });
   } catch (error: any) {
     await tx.rollback();
+    if (error instanceof RangeError) return fail(400, 'Amount exceeds supported precision.');
     if (error?.number === 2627 || error?.number === 2601) return fail(409, 'Attendance already exists for this employee and date.');
     throw error;
   }
@@ -479,7 +500,7 @@ function deterministicExplanation(snapshot: any, question: string): string {
   const monthRows = snapshot.attendance.filter((row: any) => String(row.date).startsWith(month));
   const monthTotal = monthRows.reduce((sum: number, row: any) => sum + Number(row.total || 0), 0);
   return `I can answer from StaffPay's saved data for: “${question}”.\n\n` +
-    `There are ${snapshot.employees.length} employee records, ${snapshot.attendance.length} attendance records, and ${snapshot.production.length} daily production records. ` +
+    `There are ${snapshot.employees.length} employee records, ${snapshot.attendance.length} attendance records. ` +
     `The total of saved attendance payments is ${total.toFixed(2)}. The current month's saved attendance total is ${monthTotal.toFixed(2)} across ${monthRows.length} records. ` +
     `Historical Excel rows are stored separately and are not included in these payroll totals. ` +
     `To enable a generative explanation, configure the optional Azure OpenAI settings documented in the README.`;
@@ -510,8 +531,8 @@ async function explain(body: any, user: AuthUser): Promise<HttpResponseInit> {
     const compact = {
       employees: snapshot.employees,
       attendance: snapshot.attendance.slice(0, 150),
-      production: snapshot.production.slice(0, 100),
-      historicalRows: snapshot.historicalRecords.slice(0, 50),
+
+      historicalRows: [].slice(0, 50),
     };
     const completion = await client.chat.completions.create({
       model: process.env.AZURE_OPENAI_DEPLOYMENT!,
@@ -536,8 +557,12 @@ function contextFreeLog(message: string, error: unknown) {
 
 async function dispatch(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
   const url = new URL(request.url);
-  const path = url.pathname.replace(/^\/api\/?/i, '').replace(/\/$/, '');
+  let path = url.pathname.replace(/^\/api\/?/i, '').replace(/\/$/, '');
   const method = request.method.toUpperCase();
+  if (path.startsWith('mobile/')) {
+    path = path.slice('mobile/'.length);
+    if (!['GET auth/me','POST scan','GET workplaces','GET rates','POST attendance'].includes(method + ' ' + path)) return fail(404, 'Mobile route unavailable.');
+  }
 
   // The rolesSource body must be read exactly once. Handle it before the
   // dispatcher parses ordinary API payloads.
@@ -561,28 +586,256 @@ async function dispatch(request: HttpRequest, context: InvocationContext): Promi
   if (path === 'auth/logout' && method === 'POST') return fail(410, 'Sign out using /.auth/logout.');
   if (path === 'auth/change-password' && method === 'POST') return fail(410, 'Passwords are managed by your Microsoft Entra administrator or organization self-service password reset.');
   if (path === 'auth/me' && method === 'GET') {
-    const principal = parsePrincipal(request);
-    if (!principal) return json(200, { user: null });
-    const user = await userForPrincipal(principal);
-    if (!user) return fail(403, 'Your Microsoft account is not yet assigned a StaffPay role. Ask the administrator to grant access.');
+    const user = await resolveUser(request);
+    if (!user) return fail(/^\/api\/mobile\//i.test(url.pathname) ? 401 : 403, 'Your Microsoft account is not yet assigned a StaffPay role. Ask the administrator to grant access.');
     return json(200, { user: responseUser(user) });
+  }
+
+
+  const operationalRoles: StaffRole[] = ['ADMIN','MANAGER','PAYROLL','VIEWER'];
+  if (path === 'scan' && method === 'POST') {
+    const auth = await authorize(request, ['ADMIN','MANAGER']);
+    if (isResponse(auth)) return auth;
+    const barcode = str(body.barcode, 161);
+    if (!barcode || barcode.length > 160) return fail(400, 'Enter a valid barcode.');
+    const db = await pool();
+    const result = await db.request().input('barcode', sql.NVarChar(160), barcode).query(
+      'SELECT e.EmployeeId AS id, e.EmployeeCode AS employeeCode, e.FullName AS name, e.IsActive AS active FROM StaffPay.EmployeeBarcodeMappings m JOIN StaffPay.Employees e ON e.EmployeeId=m.EmployeeId WHERE m.Barcode=@barcode');
+    const employee = result.recordset[0];
+    if (!employee) return fail(404, 'Barcode is unknown.');
+    if (!employee.active) return fail(409, 'Employee is inactive.');
+    return json(200, employee);
+  }
+  if (path === 'employees' && method === 'GET') {
+    const auth = await authorize(request, operationalRoles);
+    if (isResponse(auth)) return auth;
+    const offset = Number(url.searchParams.get('offset') ?? 0);
+    const limit = Number(url.searchParams.get('limit') ?? 50);
+    if (!Number.isInteger(offset) || offset < 0 || offset > 1000000 ||
+        !Number.isInteger(limit) || limit < 1 || limit > 100) return fail(400, 'Invalid pagination.');
+    const db = await pool();
+    const result = await db.request()
+      .input('search', sql.NVarChar(120), str(url.searchParams.get('q'), 120))
+      .input('offset', sql.Int, offset).input('limit', sql.Int, limit).query(
+                "SELECT e.EmployeeId AS id,e.FullName AS name,e.EmployeeCode AS employeeCode,e.IsActive AS active,m.Barcode AS barcode,e.CreatedAtUtc AS createdAt,e.UpdatedAtUtc AS updatedAt FROM StaffPay.Employees e LEFT JOIN StaffPay.EmployeeBarcodeMappings m ON m.EmployeeId=e.EmployeeId WHERE CHARINDEX(@search,e.FullName)>0 OR CHARINDEX(@search,e.EmployeeCode)>0 OR CHARINDEX(@search,m.Barcode)>0 OR @search=N'' ORDER BY e.FullName,e.EmployeeId OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY");
+    return json(200, result.recordset);
+  }
+  if (path === 'workplaces' && method === 'GET') {
+    const auth = await authorize(request, operationalRoles);
+    if (isResponse(auth)) return auth;
+    const db = await pool();
+    const result = await db.request().input('all', sql.Bit, auth.role === 'ADMIN' && url.searchParams.get('includeInactive') === 'true').query(
+      'SELECT WorkLocationId AS id, Name AS name, IsActive AS active FROM StaffPay.WorkLocations WHERE @all=1 OR IsActive=1 ORDER BY Name');
+    return json(200, result.recordset);
+  }
+  const workplaceMatch = path.match(/^workplaces\/([^/]+)$/);
+  if ((path === 'workplaces' && method === 'POST') || (workplaceMatch && ['PUT','DELETE'].includes(method))) {
+    const auth = await authorize(request, ['ADMIN']);
+    if (isResponse(auth)) return auth;
+    const id = workplaceMatch ? dbGuid(workplaceMatch[1]) : null;
+    const name = method === 'DELETE' ? null : str(body.name, 101);
+    if ((workplaceMatch && !id) || (method !== 'DELETE' && (!name || name.length > 100)) ||
+        (method === 'PUT' && typeof body.active !== 'boolean')) return fail(400, 'Invalid workplace details.');
+    const tx = new sql.Transaction(await pool());
+    await tx.begin();
+    try {
+      const q = new sql.Request(tx).input('id', sql.UniqueIdentifier, id)
+        .input('name', sql.NVarChar(100), name).input('active', sql.Bit, method === 'POST' || (method === 'PUT' && body.active));
+      const result = await q.query(id
+        ? 'UPDATE StaffPay.WorkLocations SET Name=COALESCE(@name,Name),IsActive=@active,UpdatedAtUtc=SYSUTCDATETIME() OUTPUT inserted.WorkLocationId AS id, inserted.Name AS name, inserted.IsActive AS active WHERE WorkLocationId=@id'
+        : 'INSERT INTO StaffPay.WorkLocations(Name) OUTPUT inserted.WorkLocationId AS id, inserted.Name AS name, inserted.IsActive AS active VALUES(@name)');
+      const saved = result.recordset[0];
+      if (!saved) { await tx.rollback(); return fail(404, 'Workplace not found.'); }
+      await audit(auth, 'WORKPLACE_' + method, 'WorkLocation', saved.id, undefined, tx);
+      await tx.commit();
+      return json(id ? 200 : 201, saved);
+    } catch (error: any) {
+      await tx.rollback();
+      if ([2601,2627].includes(error?.number)) return fail(409, 'Workplace name already exists.');
+      throw error;
+    }
+  }
+  if (path === 'rates' && method === 'GET') {
+    const auth = await authorize(request, operationalRoles);
+    if (isResponse(auth)) return auth;
+    const date = dateOnly(url.searchParams.get('date'));
+    if (!date) return fail(400, 'Choose a valid work date.');
+    const db = await pool();
+    const result = await db.request().input('date', sql.Date, date).query(
+      'SELECT r.WorkRateId AS id,w.WorkTypeId AS workTypeId,w.Name AS name,r.Unit AS unit,CONVERT(varchar(30),r.RateAmount) AS amount FROM StaffPay.WorkRates r JOIN StaffPay.WorkTypes w ON r.WorkTypeId=w.WorkTypeId WHERE r.IsActive=1 AND w.IsActive=1 AND r.EffectiveFrom<=@date AND (r.EffectiveTo IS NULL OR r.EffectiveTo>=@date) ORDER BY w.Name');
+    return json(200, result.recordset);
+  }
+
+
+
+  if (path === 'dashboard' && method === 'GET') {
+    const auth = await authorize(request, operationalRoles);
+    if (isResponse(auth)) return auth;
+    const from = dateOnly(url.searchParams.get('from'));
+    const to = dateOnly(url.searchParams.get('to'));
+    const employeeFilter = url.searchParams.get('employeeId');
+    const workplaceFilter = url.searchParams.get('workplaceId');
+    const employeeId = dbGuid(employeeFilter);
+    const workplaceId = dbGuid(workplaceFilter);
+    const status = url.searchParams.get('status');
+    if (!from || !to || from > to || (employeeFilter && !employeeId) || (workplaceFilter && !workplaceId) ||
+        (status && !attendanceStatuses.includes(status as AttendanceStatus))) return fail(400, 'Invalid dashboard filters.');
+    const reportQuery = (await pool()).request().input('from', sql.Date, from).input('to', sql.Date, to)
+      .input('employee', sql.UniqueIdentifier, employeeId).input('location', sql.UniqueIdentifier, workplaceId)
+      .input('status', sql.NVarChar(20), status || null);
+    const result = await reportQuery.query(
+      "SELECT COUNT(*) AS activeEmployees FROM StaffPay.Employees WHERE IsActive=1 AND (@employee IS NULL OR EmployeeId=@employee); " +
+      "SELECT a.AttendanceId AS id,CONVERT(char(10),a.AttendanceDate,23) AS date,a.EmployeeId AS employeeId,e.FullName AS employeeName,a.WorkLocationId AS workplaceId,a.WorkLocationNameSnapshot AS workplaceName,a.Status AS status,CONVERT(varchar(30),a.TotalAmount) AS total,CONVERT(varchar(30),COALESCE(p.Amount,0)) AS paid,CONVERT(varchar(30),a.TotalAmount-COALESCE(p.Amount,0)) AS outstanding FROM StaffPay.Attendance a JOIN StaffPay.Employees e ON e.EmployeeId=a.EmployeeId OUTER APPLY(SELECT CONVERT(decimal(18,2),SUM(x.Amount)) AS Amount FROM StaffPay.PaymentAllocations x JOIN StaffPay.PaymentRecords r ON r.PaymentId=x.PaymentId WHERE x.AttendanceId=a.AttendanceId AND r.ReversedAtUtc IS NULL) p WHERE a.AttendanceDate BETWEEN @from AND @to AND (@employee IS NULL OR a.EmployeeId=@employee) AND (@location IS NULL OR a.WorkLocationId=@location) AND (@status IS NULL OR a.Status=@status) ORDER BY a.AttendanceDate,e.FullName");
+    const [count, rows] = result.recordsets as [sql.IRecordSet<any>, sql.IRecordSet<any>];
+    const totals = rows.reduce((sum, row) => ({
+      total: sum.total + scaledDecimal(row.total, 2),
+      paid: sum.paid + scaledDecimal(row.paid, 2),
+      outstanding: sum.outstanding + scaledDecimal(row.outstanding, 2),
+    }), { total: 0n, paid: 0n, outstanding: 0n });
+    return json(200, { ...count[0], rows: rows.map(row => ({ ...row, paymentStatus: paymentBalance(scaledDecimal(row.total, 2), scaledDecimal(row.paid, 2)).status })), totals: {
+      total: formatCents(totals.total), paid: formatCents(totals.paid), outstanding: formatCents(totals.outstanding)
+    } });
+  }
+  const correction = path.match(/^attendance\/([^/]+)$/);
+  if (correction && method === 'PUT') {
+    const auth = await authorize(request, ['ADMIN','MANAGER']);
+    if (isResponse(auth)) return auth;
+    const id = dbGuid(correction[1]);
+    const workplaceId = dbGuid(body.workplaceId);
+    const reason = str(body.reason, 501);
+    if (!id || !reason || reason.length > 500 || (body.workplaceId != null && !workplaceId)) return fail(400, 'Provide a valid correction reason and workplace.');
+    const notes = str(body.notes, 500) || null;
+    const tx = new sql.Transaction(await pool());
+    await tx.begin();
+    try {
+      const q = new sql.Request(tx).input('id', sql.UniqueIdentifier, id)
+        .input('workplace', sql.UniqueIdentifier, workplaceId).input('notes', sql.NVarChar(500), notes);
+      const prior = await q.query('SELECT Status AS status, WorkLocationId AS workplaceId, WorkLocationNameSnapshot AS workplaceName, Notes AS notes FROM StaffPay.Attendance WITH (UPDLOCK,HOLDLOCK) WHERE AttendanceId=@id');
+      const before = prior.recordset[0];
+      if (!before) { await tx.rollback(); return fail(404, 'Attendance not found.'); }
+      if (workplaceId && !requiresWorkplace(before.status)) { await tx.rollback(); return fail(400, 'This status cannot have a workplace.'); }
+      let workplaceName = before.workplaceName;
+      if (workplaceId && workplaceId !== before.workplaceId) {
+        const location = await q.query('SELECT Name FROM StaffPay.WorkLocations WITH (HOLDLOCK) WHERE WorkLocationId=@workplace AND IsActive=1');
+        workplaceName = location.recordset[0]?.Name;
+        if (!workplaceName) { await tx.rollback(); return fail(409, 'Workplace is inactive or unavailable.'); }
+      }
+      q.input('name', sql.NVarChar(100), workplaceName);
+      await q.query('UPDATE StaffPay.Attendance SET Notes=@notes,WorkLocationId=COALESCE(@workplace,WorkLocationId),WorkLocationNameSnapshot=@name,UpdatedAtUtc=SYSUTCDATETIME() WHERE AttendanceId=@id');
+      await audit(auth, 'ATTENDANCE_CORRECT', 'Attendance', id, {
+        reason, before, after: { notes, workplaceId: workplaceId || before.workplaceId, workplaceName }
+      }, tx);
+      await tx.commit();
+      return json(200, { id });
+    } catch (error) {
+      await tx.rollback();
+      throw error;
+    }
+  }
+
+  if (path === 'payments' && method === 'GET') {
+    const auth = await authorize(request, ['ADMIN','PAYROLL']);
+    if (isResponse(auth)) return auth;
+    const db = await pool();
+    const rows = await db.request().query(
+      "SELECT TOP(200) p.PaymentId AS id,p.EmployeeId AS employeeId,e.FullName AS employeeName,CONVERT(char(10),p.PaidOn,23) AS paidOn,CONVERT(varchar(30),p.Amount) AS amount,p.Method AS method,p.Reference AS reference,p.ReversedAtUtc AS reversedAt FROM StaffPay.PaymentRecords p JOIN StaffPay.Employees e ON e.EmployeeId=p.EmployeeId ORDER BY p.PaidOn DESC,p.PaymentId DESC");
+    return json(200, rows.recordset);
+  }
+  if (path === 'payments' && method === 'POST') {
+    const auth = await authorize(request, ['ADMIN','PAYROLL']);
+    if (isResponse(auth)) return auth;
+    const employeeId = dbGuid(body.employeeId);
+    const requestId = dbGuid(body.requestId);
+    const from = dateOnly(body.from);
+    const to = dateOnly(body.to);
+    const paidOn = dateOnly(body.paidOn);
+    const methodName = str(body.method, 20);
+    const reference = str(body.reference, 100) || null;
+    const notes = str(body.notes, 500) || null;
+    const amount = typeof body.amount === 'string' ? body.amount : '';
+    if (!employeeId || !requestId || !from || !to || from > to || !paidOn ||
+        !/^\d{1,16}(?:\.\d{1,2})?$/.test(amount) || !['Cash','Bank transfer','Cheque','Other'].includes(methodName)) {
+      return fail(400, 'Enter an employee, valid period, payment date, amount and method.');
+    }
+    const cents = scaledDecimal(amount, 2);
+    if (cents === 0n) return fail(400, 'Enter a positive amount.');
+    const tx = new sql.Transaction(await pool());
+    await tx.begin();
+    try {
+      const employee = await new sql.Request(tx).input('employeeId', sql.UniqueIdentifier, employeeId)
+        .query('SELECT EmployeeId FROM StaffPay.Employees WITH (UPDLOCK,HOLDLOCK) WHERE EmployeeId=@employeeId');
+      if (!employee.recordset.length) { await tx.rollback(); return fail(404, 'Employee not found.'); }
+
+      const duplicate = await new sql.Request(tx).input('employee', sql.UniqueIdentifier, employeeId)
+        .input('from', sql.Date, from).input('to', sql.Date, to).input('date', sql.Date, paidOn)
+        .input('amount', sql.VarChar(30), centsToSql(cents)).input('method', sql.NVarChar(20), methodName)
+        .input('reference', sql.NVarChar(100), reference).query(
+          "SELECT TOP (1) PaymentId FROM StaffPay.PaymentRecords WHERE EmployeeId=@employee AND PeriodFrom=@from AND PeriodTo=@to AND PaidOn=@date AND Amount=CONVERT(decimal(18,2),@amount) AND Method=@method AND ISNULL(Reference,N'')=ISNULL(@reference,N'') AND ReversedAtUtc IS NULL");
+      if (duplicate.recordset.length) { await tx.rollback(); return fail(409, 'A matching payment exists. Use a distinct reference for a separate payment.'); }
+
+      const balances = await new sql.Request(tx).input('employeeId', sql.UniqueIdentifier, employeeId)
+        .input('from', sql.Date, from).input('to', sql.Date, to).query(
+          "SELECT a.AttendanceId AS id,CONVERT(varchar(30),a.TotalAmount-COALESCE(p.Amount,0)) AS outstanding FROM StaffPay.Attendance a WITH (HOLDLOCK) OUTER APPLY(SELECT CONVERT(decimal(18,2),SUM(x.Amount)) AS Amount FROM StaffPay.PaymentAllocations x JOIN StaffPay.PaymentRecords r ON r.PaymentId=x.PaymentId WHERE x.AttendanceId=a.AttendanceId AND r.ReversedAtUtc IS NULL) p WHERE a.EmployeeId=@employeeId AND a.AttendanceDate BETWEEN @from AND @to AND a.TotalAmount>COALESCE(p.Amount,0) ORDER BY a.AttendanceDate,a.AttendanceId");
+      const { allocations, unallocated } = allocatePayment(cents, balances.recordset.map(row => ({
+        id: row.id, outstanding: scaledDecimal(row.outstanding, 2)
+      })));
+      if (unallocated > 0n) { await tx.rollback(); return fail(409, 'Payment exceeds outstanding wages in this period or was already recorded.'); }
+
+      const payment = await new sql.Request(tx).input('id', sql.UniqueIdentifier, requestId)
+        .input('employeeId', sql.UniqueIdentifier, employeeId).input('from', sql.Date, from).input('to', sql.Date, to)
+        .input('date', sql.Date, paidOn).input('amount', sql.VarChar(30), centsToSql(cents))
+        .input('method', sql.NVarChar(20), methodName).input('reference', sql.NVarChar(100), reference)
+        .input('notes', sql.NVarChar(500), notes).query(
+          "INSERT INTO StaffPay.PaymentRecords(RequestId,EmployeeId,PeriodFrom,PeriodTo,PaidOn,Amount,Method,Reference,Notes) OUTPUT inserted.PaymentId AS id VALUES(@id,@employeeId,@from,@to,@date,CONVERT(decimal(18,2),@amount),@method,@reference,@notes)");
+      const id = payment.recordset[0].id;
+      for (const allocation of allocations) {
+        await new sql.Request(tx).input('paymentId', sql.UniqueIdentifier, id).input('attendanceId', sql.UniqueIdentifier, allocation.id)
+          .input('amount', sql.VarChar(30), centsToSql(allocation.amount))
+          .query('INSERT INTO StaffPay.PaymentAllocations(PaymentId,AttendanceId,Amount) VALUES(@paymentId,@attendanceId,CONVERT(decimal(18,2),@amount))');
+      }
+      await audit(auth, 'PAYMENT_CREATE', 'Payment', id, undefined, tx);
+      await tx.commit();
+      return json(201, { id });
+    } catch (error: any) {
+      await tx.rollback();
+      if ([2601,2627].includes(error?.number)) return fail(409, 'Payment request already recorded.');
+      throw error;
+    }
+  }
+  const reversal = path.match(/^payments\/([^/]+)\/reverse$/);
+  if (reversal && method === 'POST') {
+    const auth = await authorize(request, ['ADMIN','PAYROLL']);
+    if (isResponse(auth)) return auth;
+    const id = dbGuid(reversal[1]);
+    const reason = str(body.reason, 501);
+    if (!id || !reason || reason.length > 500) return fail(400, 'Provide a payment ID and reversal reason.');
+    const tx = new sql.Transaction(await pool());
+    await tx.begin();
+    try {
+      const q = new sql.Request(tx).input('id', sql.UniqueIdentifier, id).input('reason', sql.NVarChar(500), reason);
+      await q.query('SELECT e.EmployeeId FROM StaffPay.Employees e WITH (UPDLOCK,HOLDLOCK) WHERE e.EmployeeId=(SELECT EmployeeId FROM StaffPay.PaymentRecords WHERE PaymentId=@id)');
+      const result = await q.query('UPDATE StaffPay.PaymentRecords SET ReversedAtUtc=SYSUTCDATETIME(),ReversalReason=@reason OUTPUT inserted.PaymentId AS id WHERE PaymentId=@id AND ReversedAtUtc IS NULL');
+      if (!result.recordset.length) { await tx.rollback(); return fail(409, 'Payment is missing or already reversed.'); }
+      await audit(auth, 'PAYMENT_REVERSE', 'Payment', id, undefined, tx);
+      await tx.commit();
+      return json(200, { id });
+    } catch (error) {
+      await tx.rollback();
+      throw error;
+    }
   }
 
   if (path === 'payroll' && method === 'GET') {
     const auth = await authorize(request, STAFF_ROLES);
     if (isResponse(auth)) return auth;
-    if (auth.role === 'PRODUCTION') {
-      const db = await pool();
-      const production = await db.request().query(`SELECT ProductionId AS id, CONVERT(char(10),ProductionDate,23) AS date, ItemName AS itemName, Unit AS unit, Quantity AS quantity, Notes AS notes, CreatedAtUtc AS createdAt FROM StaffPay.DailyProduction ORDER BY ProductionDate DESC`);
-      return json(200, { employees: [], rates: [], attendance: [], production: production.recordset, imports: [], historicalRecords: [] });
-    }
+    if (auth.role === 'PRODUCTION') return fail(403, 'This role has no operational access.');
     const snapshot = await getSnapshot(auth);
     if (auth.role !== 'ADMIN' && auth.role !== 'PAYROLL') snapshot.employees = snapshot.employees.map((employee: any) => ({ ...employee, bankDetails: null }));
     return json(200, snapshot);
   }
 
   if (path === 'employees' && method === 'POST') {
-    const auth = await authorize(request, ['ADMIN','MANAGER']);
+    const auth = await authorize(request, ['ADMIN']);
     return isResponse(auth) ? auth : createEmployee(body, auth);
   }
   const bankMatch = path.match(/^employees\/([^/]+)\/bank-details$/);
@@ -643,8 +896,39 @@ async function dispatch(request: HttpRequest, context: InvocationContext): Promi
     return json(200, { success: true });
   }
   const employeeMatch = path.match(/^employees\/([^/]+)$/);
+
+  if (employeeMatch && method === 'PUT') {
+    const auth = await authorize(request, ['ADMIN']);
+    if (isResponse(auth)) return auth;
+    const id = dbGuid(employeeMatch[1]);
+    const name = str(body.name, 121);
+    const code = str(body.employeeCode, 41);
+    const barcode = body.generateBarcode === true ? randomUUID() : str(body.barcode, 161);
+    if (!id || !name || name.length > 120 || !code || code.length > 40 || barcode.length > 160 ||
+        typeof body.active !== 'boolean') return fail(400, 'Invalid employee details.');
+    const tx = new sql.Transaction(await pool());
+    await tx.begin();
+    try {
+      const result = await new sql.Request(tx).input('id', sql.UniqueIdentifier, id)
+        .input('name', sql.NVarChar(120), name).input('code', sql.NVarChar(40), code).input('active', sql.Bit, body.active)
+        .query('UPDATE StaffPay.Employees SET FullName=@name,EmployeeCode=@code,IsActive=@active,UpdatedAtUtc=SYSUTCDATETIME() WHERE EmployeeId=@id');
+      if (!result.rowsAffected[0]) { await tx.rollback(); return fail(404, 'Employee not found.'); }
+      if (barcode) {
+        await new sql.Request(tx).input('id', sql.UniqueIdentifier, id).input('barcode', sql.NVarChar(160), barcode)
+          .query('UPDATE StaffPay.EmployeeBarcodeMappings SET Barcode=@barcode,UpdatedAtUtc=SYSUTCDATETIME() WHERE EmployeeId=@id; IF @@ROWCOUNT=0 INSERT INTO StaffPay.EmployeeBarcodeMappings(EmployeeId,Barcode) VALUES(@id,@barcode);');
+      }
+      await audit(auth, 'EMPLOYEE_UPDATE', 'Employee', id, undefined, tx);
+      await tx.commit();
+      return json(200, { id, barcode: barcode || undefined });
+    } catch (error: any) {
+      await tx.rollback();
+      if ([2601,2627].includes(error?.number)) return fail(409, 'Employee ID or barcode already exists.');
+      throw error;
+    }
+  }
+
   if (employeeMatch && method === 'DELETE') {
-    const auth = await authorize(request, ['ADMIN','MANAGER']);
+    const auth = await authorize(request, ['ADMIN']);
     if (isResponse(auth)) return auth;
     const employeeId = dbGuid(employeeMatch[1]);
     if (!employeeId) return fail(400, 'Invalid employee ID.');
@@ -655,52 +939,64 @@ async function dispatch(request: HttpRequest, context: InvocationContext): Promi
     return json(200, { success: true });
   }
 
+  if (path === 'work-types' && method === 'GET') {
+    const auth = await authorize(request, operationalRoles);
+    if (isResponse(auth)) return auth;
+    const result = await (await pool()).request().input('all', sql.Bit, auth.role === 'ADMIN').query(
+      'SELECT WorkTypeId AS id,Name AS name,IsActive AS active FROM StaffPay.WorkTypes WHERE @all=1 OR IsActive=1 ORDER BY Name');
+    return json(200, result.recordset);
+  }
+  const workType = path.match(/^work-types\/([^/]+)$/);
+  if ((path === 'work-types' && method === 'POST') || (workType && method === 'PUT')) {
+    const auth = await authorize(request, ['ADMIN']);
+    if (isResponse(auth)) return auth;
+    const id = workType ? dbGuid(workType[1]) : null;
+    const name = str(body.name, 101);
+    if (!name || name.length > 100 || (workType && (!id || typeof body.active !== 'boolean'))) return fail(400, 'Invalid work type details.');
+    const tx = new sql.Transaction(await pool());
+    await tx.begin();
+    try {
+      const q = new sql.Request(tx).input('id', sql.UniqueIdentifier, id).input('name', sql.NVarChar(100), name)
+        .input('active', sql.Bit, method === 'POST' || body.active === true);
+      const result = await q.query(id
+        ? 'UPDATE StaffPay.WorkTypes SET Name=@name,IsActive=@active,UpdatedAtUtc=SYSUTCDATETIME() OUTPUT inserted.WorkTypeId AS id WHERE WorkTypeId=@id'
+        : 'INSERT INTO StaffPay.WorkTypes(Name) OUTPUT inserted.WorkTypeId AS id VALUES(@name)');
+      const saved = result.recordset[0];
+      if (!saved) { await tx.rollback(); return fail(404, 'Work type not found.'); }
+      await audit(auth, 'WORK_TYPE_' + method, 'WorkType', saved.id, undefined, tx);
+      await tx.commit();
+      return json(id ? 200 : 201, saved);
+    } catch (error: any) {
+      await tx.rollback();
+      if ([2601,2627].includes(error?.number)) return fail(409, 'Work type name already exists.');
+      throw error;
+    }
+  }
   if (path === 'rates' && method === 'POST') {
-    const auth = await authorize(request, ['ADMIN','MANAGER']);
+    const auth = await authorize(request, ['ADMIN']);
     return isResponse(auth) ? auth : addRate(body, auth);
   }
   const rateMatch = path.match(/^rates\/([^/]+)$/);
   if (rateMatch && method === 'DELETE') {
-    const auth = await authorize(request, ['ADMIN','MANAGER']);
+    const auth = await authorize(request, ['ADMIN']);
     if (isResponse(auth)) return auth;
     const rateId = dbGuid(rateMatch[1]);
     if (!rateId) return fail(400, 'Invalid rate ID.');
     const db = await pool(); const q = db.request(); q.input('id', sql.UniqueIdentifier, rateId);
-    const check = await q.query(`SELECT COUNT(*) AS Count FROM StaffPay.AttendanceWorkItems WHERE WorkRateId=@id`);
-    if (check.recordset[0].Count > 0) return fail(409, 'This rate is referenced by saved attendance. Mark it inactive or set an end date instead of deleting historical rate data.');
-    const del = db.request(); del.input('id', sql.UniqueIdentifier, rateId);
+
     // Soft-deactivate without rewriting the historical effective-date interval.
     // This also works for future-dated rates where today's date precedes EffectiveFrom.
-    const result = await del.query(`UPDATE StaffPay.WorkRates SET IsActive=0 WHERE WorkRateId=@id`);
+    const result = await q.query(`UPDATE StaffPay.WorkRates SET IsActive=0 WHERE WorkRateId=@id`);
     if (!result.rowsAffected[0]) return fail(404, 'Work rate not found.');
     await audit(auth, 'WORK_RATE_DEACTIVATE', 'WorkRate', rateId);
     return json(200, { success: true });
   }
 
   if (path === 'attendance' && method === 'POST') {
-    const auth = await authorize(request, ['ADMIN','MANAGER','PAYROLL']);
+    const auth = await authorize(request, /^\/api\/mobile\//i.test(url.pathname) ? ['ADMIN','MANAGER'] : ['ADMIN','MANAGER','PAYROLL']);
     return isResponse(auth) ? auth : recordAttendance(body, auth);
   }
-  if (path === 'production' && method === 'POST') {
-    const auth = await authorize(request, ['ADMIN','MANAGER','PRODUCTION']);
-    if (isResponse(auth)) return auth;
-    const date = dateOnly(body?.date);
-    const itemName = str(body?.itemName, 100);
-    const unit = str(body?.unit, 30);
-    const quantity = Number(body?.quantity);
-    const notes = str(body?.notes, 300);
-    if (!date || !itemName || !unit || !Number.isFinite(quantity) || quantity <= 0 || quantity > 100000000) return fail(400, 'Enter a valid date, item, unit and positive quantity.');
-    const db = await pool(); const q = db.request();
-    q.input('date', sql.Date, date); q.input('name', sql.NVarChar(100), itemName);
-    q.input('unit', sql.NVarChar(30), unit); q.input('qty', sql.Decimal(18,4), quantity); q.input('notes', sql.NVarChar(300), notes || null);
-    const result = await q.query(`INSERT INTO StaffPay.DailyProduction(ProductionDate,ItemName,Unit,Quantity,Notes) OUTPUT inserted.ProductionId AS id, CONVERT(char(10),inserted.ProductionDate,23) AS date, inserted.ItemName AS itemName, inserted.Unit AS unit, inserted.Quantity AS quantity, inserted.Notes AS notes VALUES(@date,@name,@unit,@qty,@notes)`);
-    await audit(auth, 'DAILY_PRODUCTION_CREATE', 'DailyProduction', result.recordset[0].id);
-    return json(201, result.recordset[0]);
-  }
-  if (path === 'import/historical' && method === 'POST') {
-    const auth = await authorize(request, ['ADMIN','PAYROLL']);
-    return isResponse(auth) ? auth : importHistorical(body, auth);
-  }
+  if (path === 'production' || path.startsWith('import/')) return fail(410, 'This module is disabled.');
   if (path === 'explain' && method === 'POST') {
     const auth = await authorize(request, ['ADMIN','MANAGER','PAYROLL','VIEWER']);
     return isResponse(auth) ? auth : explain(body, auth);
@@ -783,7 +1079,7 @@ app.http('StaffPayApi', {
     try {
       return await dispatch(request, context);
     } catch (error: any) {
-      context.error('StaffPay API request failed', { path: request.url, message: error?.message, number: error?.number });
+      context.error('StaffPay API request failed', { invocationId: context.invocationId, number: error?.number });
       return fail(500, 'StaffPay could not complete the request. Check Application Insights for the correlation details.');
     }
   },

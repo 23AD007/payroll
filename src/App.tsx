@@ -1,10 +1,15 @@
+import { AttendanceCorrection } from './pages/AttendanceCorrection';
+import { EmployeeEditor } from './pages/EmployeeEditor';
+import { AttendanceReport } from './pages/AttendanceReport';
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { PaymentsPage } from './pages/PaymentsPage';
 import { api } from './lib/api';
-import * as XLSX from 'xlsx';
+import { WorkplacesPage, type Workplace } from './pages/WorkplacesPage';
 import {
+  MapPin,
   Activity, ArrowDownToLine, Banknote, CalendarDays, Check, ChevronRight,
-  CircleHelp, FileSpreadsheet, History, KeyRound, LayoutDashboard, LoaderCircle,
-  LogOut, Menu, Package, Plus, RefreshCw, Search, Settings2, ShieldCheck,
+  CircleHelp, History, KeyRound, LayoutDashboard, LoaderCircle,
+  LogOut, Menu, Plus, RefreshCw, Search, Settings2, ShieldCheck,
   Trash2, Users, Wallet, X
 } from 'lucide-react';
 import './StaffPay.css';
@@ -12,7 +17,7 @@ import './AuthStyles.css';
 
 type Role = 'ADMIN' | 'MANAGER' | 'PAYROLL' | 'PRODUCTION' | 'VIEWER';
 type SessionUser = { id: string; username: string; displayName: string; role: Role };
-type ManagedUser = SessionUser & { active: boolean; createdAt: string };
+type ManagedUser = SessionUser & { email?: string; active: boolean; createdAt: string };
 type BankDetails = {
   accountHolderName?: string;
   bankName?: string;
@@ -22,6 +27,7 @@ type BankDetails = {
   upiId?: string;
 };
 type Employee = {
+  barcode?: string | null;
   id: string;
   name: string;
   employeeCode: string;
@@ -48,6 +54,8 @@ type WorkLine = {
   subtotal: number;
 };
 type Attendance = {
+  workplaceId?: string | null;
+  workplaceName?: string | null;
   id: string;
   employeeId: string;
   date: string;
@@ -57,63 +65,34 @@ type Attendance = {
   notes: string;
   createdAt: string;
 };
-type Production = {
-  id: string;
-  date: string;
-  itemName: string;
-  unit: string;
-  quantity: number;
-  notes: string;
-};
-type Historical = {
-  id: string;
-  importBatchId: string;
-  sourceFile: string;
-  sheetName: string;
-  rowNumber: number;
-  rawData: Record<string, unknown>;
-  normalizedData: Record<string, unknown>;
-  dataStatus: 'COMPLETE' | 'INCOMPLETE' | 'NEEDS_REVIEW';
-  missingFields: string[];
-};
-type ImportBatch = {
-  id: string;
-  fileName: string;
-  rowCount: number;
-  skippedDuplicates?: number;
-  status: string;
-  createdAt: string;
-};
 type Snapshot = {
   employees: Employee[];
   rates: Rate[];
   attendance: Attendance[];
-  production: Production[];
-  imports: ImportBatch[];
-  historicalRecords: Historical[];
+  workplaces: Workplace[];
 };
-type Tab = 'overview' | 'employees' | 'attendance' | 'production' | 'rates' | 'history' | 'imports' | 'access';
-type ImportRow = { sheetName: string; rowNumber: number; data: Record<string, unknown> };
+type Tab = 'overview' | 'employees' | 'attendance' | 'workplaces' | 'rates' | 'history' | 'payments' | 'profile' | 'report' | 'access';
 
 const today = new Date().toLocaleDateString('en-CA');
 const blankSnapshot: Snapshot = {
-  employees: [], rates: [], attendance: [], production: [], imports: [], historicalRecords: []
+  employees: [], rates: [], attendance: [], workplaces: []
 };
 const roleTabs: Record<Role, Tab[]> = {
-  ADMIN: ['overview', 'employees', 'attendance', 'production', 'rates', 'history', 'imports', 'access'],
-  MANAGER: ['overview', 'employees', 'attendance', 'production', 'rates', 'history'],
-  PAYROLL: ['overview', 'employees', 'attendance', 'history', 'imports'],
-  PRODUCTION: ['overview', 'production'],
-  VIEWER: ['overview', 'employees', 'production', 'history']
+  ADMIN: ['overview', 'report', 'employees', 'attendance', 'workplaces', 'rates', 'history', 'payments', 'access'],
+  MANAGER: ['overview', 'report', 'employees', 'attendance', 'workplaces', 'rates', 'history'],
+  PAYROLL: ['overview', 'report', 'employees', 'attendance', 'history', 'payments'],
+  PRODUCTION: [],
+  VIEWER: ['overview', 'report', 'employees', 'history']
 };
 const navigation: { id: Tab; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'employees', label: 'Employees', icon: Users },
   { id: 'attendance', label: 'Attendance & pay', icon: CalendarDays },
-  { id: 'production', label: 'Daily production', icon: Package },
+  { id: 'report', label: 'Progress', icon: Activity },
+  { id: 'workplaces', label: 'Workplaces', icon: MapPin },
   { id: 'rates', label: 'Work types & rates', icon: Settings2 },
   { id: 'history', label: 'Payroll history', icon: History },
-  { id: 'imports', label: 'Historical Excel import', icon: FileSpreadsheet },
+  { id: 'payments', label: 'Payments', icon: Wallet },
   { id: 'access', label: 'User access', icon: ShieldCheck }
 ];
 
@@ -137,6 +116,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [loginNotice, setLoginNotice] = useState('');
 
+  const [workTypes, setWorkTypes] = useState<Workplace[]>([]);
   const [data, setData] = useState<Snapshot>(blankSnapshot);
   const [tab, setTab] = useState<Tab>('overview');
   const [loading, setLoading] = useState(false);
@@ -145,7 +125,9 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [mobileOpen, setMobileOpen] = useState(false);
 
+  const [profileId, setProfileId] = useState('');
   const [employeeSearch, setEmployeeSearch] = useState('');
+  const [editingEmployee, setEditingEmployee] = useState<Employee | null>(null);
   const [employeeName, setEmployeeName] = useState('');
   const [employeeCode, setEmployeeCode] = useState('');
   const [department, setDepartment] = useState('Operations');
@@ -156,6 +138,8 @@ export default function App() {
   const [attendanceDate, setAttendanceDate] = useState(today);
   const [attendanceStatus, setAttendanceStatus] = useState('Present');
   const [quantities, setQuantities] = useState<Record<string, string>>({});
+  const [workplaceId, setWorkplaceId] = useState('');
+  const needsWorkplace = ['Present', 'Half day'].includes(attendanceStatus);
   const [attendanceNotes, setAttendanceNotes] = useState('');
 
   const [workTypeName, setWorkTypeName] = useState('');
@@ -163,20 +147,11 @@ export default function App() {
   const [rateUnit, setRateUnit] = useState('shift');
   const [rateDate, setRateDate] = useState(today);
 
-  const [productionDate, setProductionDate] = useState(today);
-  const [productionItem, setProductionItem] = useState('');
-  const [productionUnit, setProductionUnit] = useState('piece');
-  const [productionQuantity, setProductionQuantity] = useState('');
-  const [productionNotes, setProductionNotes] = useState('');
-
+  const [correctingAttendance, setCorrectingAttendance] = useState<Attendance | null>(null);
   const [historySearch, setHistorySearch] = useState('');
   const [historyQuestion, setHistoryQuestion] = useState('');
   const [explanation, setExplanation] = useState('');
   const [explaining, setExplaining] = useState(false);
-
-  const [importFileName, setImportFileName] = useState('');
-  const [importRows, setImportRows] = useState<ImportRow[]>([]);
-  const [importBusy, setImportBusy] = useState(false);
 
   const [managedUsers, setManagedUsers] = useState<ManagedUser[]>([]);
   const [userEdits, setUserEdits] = useState<Record<string, Partial<ManagedUser>>>({});
@@ -185,10 +160,9 @@ export default function App() {
   const [newUserRole, setNewUserRole] = useState<Role>('MANAGER');
 
 
-  const canManageEmployees = user?.role === 'ADMIN' || user?.role === 'MANAGER';
-  const canManageRates = user?.role === 'ADMIN' || user?.role === 'MANAGER';
+  const canManageEmployees = user?.role === 'ADMIN';
+  const canManageRates = user?.role === 'ADMIN';
   const canRecordAttendance = ['ADMIN', 'MANAGER', 'PAYROLL'].includes(user?.role || '');
-  const canRecordProduction = ['ADMIN', 'MANAGER', 'PRODUCTION'].includes(user?.role || '');
   const canViewBankDetails = user?.role === 'ADMIN' || user?.role === 'PAYROLL';
   const visibleNavigation = user ? navigation.filter(item => roleTabs[user.role].includes(item.id)) : [];
 
@@ -202,9 +176,7 @@ export default function App() {
         employees: snapshot.employees || [],
         rates: snapshot.rates || [],
         attendance: snapshot.attendance || [],
-        production: snapshot.production || [],
-        imports: snapshot.imports || [],
-        historicalRecords: snapshot.historicalRecords || []
+        workplaces: snapshot.workplaces || []
       });
     } catch (error) {
       setErrorText(safeError(error));
@@ -226,11 +198,11 @@ export default function App() {
         setUser(null);
         return;
       }
-      const response = await api.get('/api/auth/me');
+      const response = await api.get<{ user: SessionUser | null }>('/api/auth/me');
       const restored = response.data.user as SessionUser | null;
       if (!restored) throw new Error('Your Microsoft account is signed in but does not have a StaffPay role. Ask the administrator for access.');
       setUser(restored);
-      await refresh();
+      if (restored.role !== 'PRODUCTION') await refresh();
     } catch (error) {
       setUser(null);
       setLoginNotice(safeError(error));
@@ -261,15 +233,16 @@ export default function App() {
   }, [data.rates, attendanceDate]);
 
   const attendancePreview = effectiveRates.reduce(
-    (sum, rate) => sum + rate.amount * Math.max(0, Number(quantities[rate.id] || 0)),
+    (sum, rate) => sum + Math.round(rate.amount * Math.max(0, Number(quantities[rate.id] || 0)) * 100) *
+      (attendanceStatus === 'Half day' && ['shift','day'].includes(rate.unit) ? 0.5 : 1),
     0
-  ) * (attendanceStatus === 'Half day' ? 0.5 : 1);
+  ) / 100;
 
   const monthKey = today.slice(0, 7);
   const monthAttendance = data.attendance.filter(entry => entry.date.slice(0, 7) === monthKey);
   const monthPay = monthAttendance.reduce((sum, entry) => sum + entry.total, 0);
   const todayPay = data.attendance.filter(entry => entry.date === today).reduce((sum, entry) => sum + entry.total, 0);
-  const todayProduction = data.production.filter(row => row.date === today);
+  const todaysAttendance = data.attendance.filter(entry => entry.date === today);
   const filteredEmployees = data.employees.filter(employee =>
     (employee.name + ' ' + employee.employeeCode + ' ' + employee.department)
       .toLowerCase().includes(employeeSearch.toLowerCase())
@@ -307,9 +280,16 @@ export default function App() {
     window.location.assign('/.auth/logout?post_logout_redirect_uri=/');
   }
 
+  async function loadWorkTypes() {
+    try { setWorkTypes((await api.get<Workplace[]>('/api/work-types')).data); }
+    catch (error) { setErrorText(safeError(error)); }
+  }
+
+  useEffect(() => { if (user?.role === 'ADMIN' && tab === 'rates') void loadWorkTypes(); }, [user, tab]);
+
   async function loadManagedUsers() {
     try {
-      const response = await api.get('/api/admin/users');
+      const response = await api.get<{ users: ManagedUser[] }>('/api/admin/users');
       setManagedUsers(response.data.users || []);
     } catch (error) {
       setErrorText(safeError(error));
@@ -395,7 +375,7 @@ export default function App() {
       return;
     }
     const succeeded = await runAction(() => api.post('/api/rates', {
-      name: workTypeName.trim(), amount, unit: rateUnit, effectiveFrom: rateDate
+      name: workTypeName.trim(), amount: rateAmount, unit: rateUnit, effectiveFrom: rateDate
     }), 'Work rate saved and linked to its work type.');
     if (succeeded) setRateAmount('0');
   }
@@ -408,7 +388,7 @@ export default function App() {
     }
     const workItems = effectiveRates
       .filter(rate => Number(quantities[rate.id] || 0) > 0)
-      .map(rate => ({ rateId: rate.id, quantity: Number(quantities[rate.id]) }));
+      .map(rate => ({ rateId: rate.id, quantity: quantities[rate.id] }));
     if (!['Absent', 'Unpaid leave'].includes(attendanceStatus) && workItems.length === 0) {
       setErrorText('Add at least one quantity for paid attendance.');
       return;
@@ -417,85 +397,11 @@ export default function App() {
       employeeId: attendanceEmployee,
       date: attendanceDate,
       status: attendanceStatus,
-      workItems,
+      workplaceId: needsWorkplace ? workplaceId : null,
+      workItems: ['Absent', 'Unpaid leave'].includes(attendanceStatus) ? [] : workItems,
       notes: attendanceNotes
     }), 'Attendance and calculated payroll saved.');
     if (succeeded) { setQuantities({}); setAttendanceNotes(''); }
-  }
-
-  async function addProduction(event: FormEvent) {
-    event.preventDefault();
-    const quantity = Number(productionQuantity);
-    if (!productionItem.trim() || !Number.isFinite(quantity) || quantity <= 0) {
-      setErrorText('Enter an item and a positive production quantity.');
-      return;
-    }
-    const succeeded = await runAction(() => api.post('/api/production', {
-      date: productionDate,
-      itemName: productionItem.trim(),
-      unit: productionUnit,
-      quantity,
-      notes: productionNotes
-    }), 'Daily production recorded independently of employee attendance.');
-    if (succeeded) { setProductionItem(''); setProductionQuantity(''); setProductionNotes(''); }
-  }
-
-  async function parseWorkbook(file?: File) {
-    if (!file) return;
-    setErrorText('');
-    setNotice('');
-    try {
-      if (!/\.(xlsx|xls)$/i.test(file.name)) {
-        throw new Error('Choose an Excel workbook (.xlsx or .xls).');
-      }
-      const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
-      const rows: ImportRow[] = [];
-      for (const sheetName of workbook.SheetNames) {
-        const sheet = workbook.Sheets[sheetName];
-        const records = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
-          defval: '', raw: false
-        });
-        records.forEach((record, index) => {
-          if (Object.values(record).some(value => String(value ?? '').trim() !== '')) {
-            rows.push({ sheetName, rowNumber: index + 2, data: record });
-          }
-        });
-      }
-      if (!rows.length) throw new Error('No data rows found. Check that each sheet has a header row.');
-      if (rows.length > 300) throw new Error('This version accepts up to 300 non-empty rows per import. Split larger workbooks into smaller files.');
-      setImportFileName(file.name);
-      setImportRows(rows);
-      setNotice('Workbook parsed. Review the preview before confirming the historical import.');
-    } catch (error) {
-      setImportRows([]);
-      setImportFileName('');
-      setErrorText(safeError(error));
-    }
-  }
-
-  async function confirmImport() {
-    if (!importRows.length) return;
-    setImportBusy(true);
-    setErrorText('');
-    setNotice('');
-    try {
-      const result = await api.post('/api/import/historical', {
-        fileName: importFileName, rows: importRows
-      });
-      const summary = result.data as {
-        imported: number; duplicates: number; incomplete: number; needsReview: number; complete: number
-      };
-      await refresh();
-      setNotice('Historical import: ' + summary.imported + ' imported, ' +
-        summary.duplicates + ' duplicate rows skipped, ' + summary.incomplete +
-        ' incomplete and ' + summary.needsReview + ' needing review. No live payroll was created.');
-      setImportRows([]);
-      setImportFileName('');
-    } catch (error) {
-      setErrorText(safeError(error));
-    } finally {
-      setImportBusy(false);
-    }
   }
 
   async function explainHistory() {
@@ -503,7 +409,7 @@ export default function App() {
     setExplanation('');
     setErrorText('');
     try {
-      const response = await api.post('/api/explain', {
+      const response = await api.post<{ explanation: string }>('/api/explain', {
         question: historyQuestion.trim() || 'Summarize the latest payroll history and explain how amounts were calculated.'
       });
       setExplanation(response.data.explanation);
@@ -532,7 +438,7 @@ export default function App() {
       }
     }
     const csv = rows.map(row => row.map(value =>
-      '"' + value.replaceAll('"', '""') + '"'
+      '"' + (/^[=+\-@\t\r\n]/.test(value) ? "'" + value : value).replace(/"/g, '""') + '"'
     ).join(',')).join('\n');
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
     const anchor = document.createElement('a');
@@ -631,7 +537,7 @@ export default function App() {
                     <div>
                       <small>YOUR PAYROLL, IN ONE PLACE</small>
                       <h1>Workforce overview</h1>
-                      <p>Attendance, work rates, production and payroll in one workspace.</p>
+                      <p>Attendance, workplaces and payroll in one workspace.</p>
                     </div>
                     {canRecordAttendance && <button className="btn primary" onClick={() => setTab('attendance')}><Plus size={16} /> Record attendance</button>}
                   </div>
@@ -641,7 +547,6 @@ export default function App() {
                       <Metric label="This month’s payroll" value={money(monthPay)} note={monthAttendance.length + ' attendance entries'} icon={<Banknote />} />
                       <Metric label="Today’s payroll" value={money(todayPay)} note={data.attendance.filter(entry => entry.date === today).length + ' entries today'} icon={<Wallet />} />
                     </>}
-                    <Metric label="Items recorded today" value={String(todayProduction.length)} note="Separate daily production entries" icon={<Package />} />
                   </div>
                   {user.role !== 'PRODUCTION' && (
                     <div className="content-grid">
@@ -661,14 +566,13 @@ export default function App() {
                         {data.attendance.length === 0 && <Blank title="No attendance yet" text="Add employees and record attendance to start payroll." />}
                       </div>
                       <div className="panel">
-                        <PanelTitle title="Production snapshot" subtitle="Daily output is independent of employee payroll" />
-                        <div className="big-stat">{todayProduction.reduce((sum, row) => sum + row.quantity, 0).toLocaleString('en-IN')}</div>
-                        <p className="muted">Total quantity entered today</p>
-                        <button className="btn secondary full" onClick={() => setTab('production')}>Open daily production</button>
+                        <PanelTitle title="Today’s workplace assignments" />
+                        {["Present", "Half day", "Absent", "Paid leave", "Unpaid leave"].map(status => <p key={status}>{status} · {todaysAttendance.filter(entry => entry.status === status).length}</p>)}
+                        <p>Unrecorded active employees · {activeEmployees.filter(employee => !todaysAttendance.some(entry => entry.employeeId === employee.id)).length}</p>
+                        {todaysAttendance.filter(entry => entry.workplaceName).map(entry => <p key={entry.id}>{entry.workplaceName} · {data.employees.find(employee => employee.id === entry.employeeId)?.name}</p>)}
                         <div className="divider" />
                         {canManageEmployees && <button className="quick-link" onClick={() => setTab('employees')}><Users size={17} /> Manage employees <ChevronRight size={16} /></button>}
                         {canManageRates && <button className="quick-link" onClick={() => setTab('rates')}><Settings2 size={17} /> Configure work types and rates <ChevronRight size={16} /></button>}
-                        {user.role === 'ADMIN' && <button className="quick-link" onClick={() => setTab('imports')}><FileSpreadsheet size={17} /> Import historical Excel data <ChevronRight size={16} /></button>}
                       </div>
                     </div>
                   )}
@@ -700,7 +604,8 @@ export default function App() {
                         <div className="employee-card" key={employee.id}>
                           <div className="avatar">{employee.name.split(' ').map(part => part[0]).slice(0, 2).join('').toUpperCase()}</div>
                           <div className="employee-info">
-                            <b>{employee.name}</b>
+                            <button type="button" className="link-button" onClick={() => { setProfileId(employee.id); setTab('profile'); }}>{employee.name}</button>
+                            {canManageEmployees && <button className="link-button" type="button" onClick={() => setEditingEmployee(employee)}>Edit employee</button>}
                             <small>{employee.employeeCode} · {employee.department}</small>
                             {canViewBankDetails && <small className="bank-summary">{employee.bankDetails?.bankName ? employee.bankDetails.bankName + ' · ' + maskAccount(employee.bankDetails.accountNumberLast4) : 'Bank details not provided'}</small>}
                           </div>
@@ -743,6 +648,7 @@ export default function App() {
                           </select>
                         </Field>
                       </div>
+                      {needsWorkplace && <Field label="Workplace"><select required value={workplaceId} onChange={event => setWorkplaceId(event.target.value)}><option value="">Choose a workplace</option>{data.workplaces.filter(row => row.active).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></Field>}
                       {selectedEmployee && (
                         <div className="selected-banner">
                           <b>{selectedEmployee.name}</b><span>{selectedEmployee.employeeCode} · {selectedEmployee.department}</span>
@@ -755,7 +661,7 @@ export default function App() {
                         {effectiveRates.map(rate => (
                           <div className="work-line" key={rate.id}>
                             <b>{rate.name}</b><span>{money(rate.amount)} / {rate.unit}</span>
-                            <input aria-label={rate.name + ' quantity'} type="number" min="0" step="0.25" value={quantities[rate.id] || ''}
+                            <input aria-label={rate.name + ' quantity'} type="number" min="0" step="0.25" disabled={['Absent', 'Unpaid leave'].includes(attendanceStatus)} value={quantities[rate.id] || ''}
                               onChange={event => setQuantities(current => ({ ...current, [rate.id]: event.target.value }))} placeholder="0" />
                             <strong>{money(rate.amount * Number(quantities[rate.id] || 0))}</strong>
                           </div>
@@ -764,7 +670,7 @@ export default function App() {
                       </div>
                       <Field label="Notes (optional)"><textarea rows={2} value={attendanceNotes} onChange={event => setAttendanceNotes(event.target.value)} placeholder="Shift, task or supervisor note" /></Field>
                       <div className="total-bar">
-                        <span><b>Calculated daily pay</b><small>Half day is 50%. Absent and unpaid leave are zero.</small></span>
+                        <span><b>Estimated daily pay</b><small>Half days use half the shift or day rate. Hours, pieces and tasks use actual quantities.</small></span>
                         <strong>{money(['Absent', 'Unpaid leave'].includes(attendanceStatus) ? 0 : attendancePreview)}</strong>
                       </div>
                       <button className="btn primary" disabled={busy || !attendanceEmployee}><Check size={16} /> Save attendance and pay</button>
@@ -773,37 +679,18 @@ export default function App() {
                 </section>
               )}
 
-              {tab === 'production' && (
-                <section>
-                  <PageHeading kicker="OUTPUT TRACKING" title="Daily production"
-                    text="Record total items produced by date. Production totals are separate from employee attendance and are not assigned to individual employees." />
-                  <div className="two-col">
-                    {canRecordProduction && (
-                      <form className="panel form-panel" onSubmit={addProduction}>
-                        <h2>Record daily output</h2>
-                        <Field label="Production date"><input type="date" value={productionDate} onChange={event => setProductionDate(event.target.value)} required /></Field>
-                        <Field label="Item produced"><input value={productionItem} onChange={event => setProductionItem(event.target.value)} placeholder="e.g. Carton, bottle, finished unit" required /></Field>
-                        <div className="form-grid">
-                          <Field label="Unit"><select value={productionUnit} onChange={event => setProductionUnit(event.target.value)}><option value="piece">Piece</option><option value="box">Box</option><option value="carton">Carton</option><option value="kg">Kilogram</option><option value="litre">Litre</option><option value="bundle">Bundle</option><option value="unit">Unit</option></select></Field>
-                          <Field label="Quantity"><input type="number" min="0.01" step="0.01" value={productionQuantity} onChange={event => setProductionQuantity(event.target.value)} required /></Field>
-                        </div>
-                        <Field label="Notes (optional)"><textarea rows={2} value={productionNotes} onChange={event => setProductionNotes(event.target.value)} /></Field>
-                        <button className="btn primary full" disabled={busy}><Plus size={16} /> Save production record</button>
-                      </form>
-                    )}
-                    <div className="panel">
-                      <PanelTitle title="Production records" subtitle={data.production.length + ' entries · latest first'} />
-                      <div className="scroll-table"><table><thead><tr><th>Date</th><th>Item</th><th>Quantity</th></tr></thead>
-                        <tbody>{data.production.slice().sort((a, b) => b.date.localeCompare(a.date)).map(row => (
-                          <tr key={row.id}><td>{row.date}</td><td><b>{row.itemName}</b><small>{row.notes || '—'}</small></td><td>{row.quantity.toLocaleString('en-IN')} {row.unit}</td></tr>
-                        ))}</tbody>
-                      </table></div>
-                      {data.production.length === 0 && <Blank title="No production records" text="Production can be recorded without selecting an employee." />}
-                    </div>
-                  </div>
-                </section>
-              )}
+              {editingEmployee && <EmployeeEditor key={editingEmployee.id} employee={editingEmployee} busy={busy} save={runAction} close={() => setEditingEmployee(null)} />}
+              {correctingAttendance && <AttendanceCorrection key={correctingAttendance.id} entry={correctingAttendance} workplaces={data.workplaces} save={runAction} close={() => setCorrectingAttendance(null)} busy={busy} />}
+              {tab === 'report' && <AttendanceReport employees={data.employees} workplaces={data.workplaces} today={today} />}
+              {tab === 'profile' && <AttendanceReport employees={data.employees} workplaces={data.workplaces} today={today} employeeId={profileId} />}
 
+              {tab === 'workplaces' && <WorkplacesPage workplaces={data.workplaces} editable={canManageEmployees} busy={busy} save={runAction} />}
+
+  {tab === 'rates' && canManageRates && <WorkplacesPage kind="work type" workplaces={workTypes} editable busy={busy} save={async (work, message) => {
+                const result = await runAction(work, message);
+                if (result) await loadWorkTypes();
+                return result;
+              }} />}
               {tab === 'rates' && (
                 <section>
                   <PageHeading kicker="PAY CONFIGURATION" title="Work types & rates"
@@ -848,7 +735,7 @@ export default function App() {
                   <PageHeading kicker="PAYROLL RECORDS" title="Payroll history"
                     text="Review saved calculations, export records and ask the AI explainer about the stored history." />
                   <div className="panel">
-                    <PanelTitle title="Payroll history explainer" subtitle="Answers are grounded in saved payroll and historical import records." />
+                    <PanelTitle title="Payroll history explainer" subtitle="Answers are grounded in saved payroll and attendance records." />
                     <div className="question-row">
                       <input value={historyQuestion} onChange={event => setHistoryQuestion(event.target.value)}
                         onKeyDown={event => { if (event.key === 'Enter') void explainHistory(); }}
@@ -863,10 +750,10 @@ export default function App() {
                     <PanelTitle title="Saved attendance and payroll" subtitle={filteredHistory.length + ' entries'}
                       action={<button className="btn secondary" onClick={exportPayroll}><ArrowDownToLine size={15} /> Export CSV</button>} />
                     <div className="search-field"><Search size={16} /><input value={historySearch} onChange={event => setHistorySearch(event.target.value)} placeholder="Filter employee, ID or date" /></div>
-                    <div className="scroll-table"><table><thead><tr><th>Date</th><th>Employee</th><th>Attendance</th><th>Work performed</th><th className="right">Pay</th></tr></thead>
+                    <div className="scroll-table"><table><thead><tr><th>Date</th><th>Employee</th><th>Attendance</th><th>Workplace</th><th>Work performed</th><th className="right">Pay</th></tr></thead>
                       <tbody>{filteredHistory.map(entry => {
                         const employee = data.employees.find(item => item.id === entry.employeeId);
-                        return <tr key={entry.id}><td>{entry.date}</td><td><b>{employee?.name || 'Unknown'}</b><small>{employee?.employeeCode || '—'}</small></td><td><span className="pill gray">{entry.status}</span></td><td>{entry.workItems.map(line => line.name + ' × ' + line.quantity + ' @ ' + money(line.amount)).join(', ') || '—'}</td><td className="right"><b>{money(entry.total)}</b></td></tr>;
+                        return <tr key={entry.id}><td>{entry.date}</td><td><b>{employee?.name || 'Unknown'}</b><small>{employee?.employeeCode || '—'}</small></td><td><span className="pill gray">{entry.status}</span></td><td>{entry.workplaceName || "—"}</td><td>{entry.workItems.map(line => line.name + ' × ' + line.quantity + ' @ ' + money(line.amount)).join(', ') || '—'}</td><td className="right"><b>{money(entry.total)}</b>{['ADMIN', 'MANAGER'].includes(user.role) && <button type="button" className="link-button" onClick={() => setCorrectingAttendance(entry)}>Correct</button>}</td></tr>;
                       })}</tbody>
                     </table></div>
                     {filteredHistory.length === 0 && <Blank title="No payroll entries" text="Record attendance to build payroll history." />}
@@ -874,54 +761,7 @@ export default function App() {
                 </section>
               )}
 
-              {tab === 'imports' && (
-                <section>
-                  <PageHeading kicker="LEGACY DATA" title="Historical Excel import"
-                    text="Upload existing workbooks, including incomplete historical rows. Imported records stay separate from live attendance and payroll." />
-                  <div className="import-layout">
-                    <div className="panel form-panel">
-                      <h2>Upload historical workbook</h2>
-                      <p>Supports .xlsx and .xls files with multiple worksheets. Columns are matched by their headers.</p>
-                      <label className="upload-zone">
-                        <FileSpreadsheet size={27} /><b>Select Excel workbook</b><span>Choose a file from your device</span>
-                        <input type="file" accept=".xlsx,.xls" onChange={event => void parseWorkbook(event.target.files?.[0])} />
-                      </label>
-                      {importFileName && <div className="file-info"><FileSpreadsheet size={18} /><span><b>{importFileName}</b><small>{importRows.length} non-empty rows detected</small></span></div>}
-                      {importRows.length > 0 && (
-                        <>
-                          <div className="preview-head"><b>Import preview</b><span>{importRows.length} rows · {Array.from(new Set(importRows.map(row => row.sheetName))).length} sheets</span></div>
-                          <div className="preview-table"><table><thead><tr><th>Sheet</th><th>Row</th><th>Original columns</th></tr></thead>
-                            <tbody>{importRows.slice(0, 5).map((row, index) => (
-                              <tr key={index}><td>{row.sheetName}</td><td>{row.rowNumber}</td><td>{Object.keys(row.data).slice(0, 5).map(key => key + ': ' + String(row.data[key] || '—')).join(' · ')}</td></tr>
-                            ))}</tbody>
-                          </table></div>
-                          <p className="helper">First five rows shown. Original values and sheet names are retained for review.</p>
-                          <button className="btn primary full" onClick={() => void confirmImport()} disabled={importBusy}>
-                            {importBusy ? <LoaderCircle className="spin" /> : <Check size={16} />} Confirm historical import
-                          </button>
-                        </>
-                      )}
-                      <div className="notice-note"><ShieldCheck size={17} /><span>Historical imports do not create attendance or payroll entries. Missing values are flagged; StaffPay never invents them.</span></div>
-                    </div>
-                    <div className="panel">
-                      <PanelTitle title="Import batches" subtitle={data.imports.length + ' batches recorded'} />
-                      {data.imports.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(batch => (
-                        <div className="batch-row" key={batch.id}><FileSpreadsheet size={18} /><span><b>{batch.fileName}</b><small>{batch.rowCount} rows · {batch.status}</small></span><span className="pill gray">Imported</span></div>
-                      ))}
-                      {data.imports.length === 0 && <Blank title="No imports yet" text="Imported workbooks will appear here." />}
-                      <div className="divider" />
-                      <PanelTitle title="Historical record review" subtitle={data.historicalRecords.length + ' rows in latest records'} />
-                      {data.historicalRecords.slice().sort((a, b) => b.rowNumber - a.rowNumber).slice(0, 30).map(record => (
-                        <div className="historical-row" key={record.id}>
-                          <span className={record.dataStatus === 'COMPLETE' ? 'pill green' : record.dataStatus === 'INCOMPLETE' ? 'pill amber' : 'pill blue'}>{record.dataStatus.replace('_', ' ')}</span>
-                          <span><b>{record.sourceFile}</b><small>{record.sheetName} · Row {record.rowNumber} · {record.missingFields.length ? 'Missing: ' + record.missingFields.join(', ') : 'Matched for review'}</small></span>
-                        </div>
-                      ))}
-                      {data.historicalRecords.length === 0 && <Blank title="No historical rows" text="Import a workbook to see preserved records and completeness status." />}
-                    </div>
-                  </div>
-                </section>
-              )}
+              {tab === 'payments' && <PaymentsPage employees={data.employees} onChange={refresh} />}
 
               {tab === 'access' && user.role === 'ADMIN' && (
                 <section>

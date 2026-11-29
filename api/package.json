@@ -7,12 +7,13 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "func start",
-    "test": "node --test ../tests/*.test.mjs",
+    "test": "npm run build && node --test ../tests/*.test.mjs",
     "import:snapshot": "node ../scripts/import-appdeploy-snapshot.mjs"
   },
   "dependencies": {
     "@azure/functions": "^4.7.2",
     "@azure/identity": "^4.6.0",
+    "jose": "6.2.18",
     "mssql": "^11.0.1",
     "openai": "^5.8.2",
     "staffpay-azure": "file:.."
