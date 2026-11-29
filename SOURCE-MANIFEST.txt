@@ -1,0 +1,10 @@
+StaffPay Azure migration source
+
+Source base: AppDeploy StaffPay app_id staffpay-62vtfd, snapshot 1794238440763.
+Azure migration branch: React/Vite frontend adapted to standard same-origin fetch;
+Azure Functions v4 API, Azure SQL schema/importer, Entra authentication and staging
+workflows authored for this migration.
+
+Legacy AppDeploy backend SDK files are intentionally not included in the Azure
+branch. The current AppDeploy production app and its database have not been modified.
+No app secrets, user credentials or employee data are included.

@@ -1,0 +1,39 @@
+name: Deploy StaffPay staging API
+
+on:
+  push:
+    branches: [staging]
+    paths:
+      - 'api/**'
+      - '.github/workflows/deploy-staging-functions.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install and build Function App
+        working-directory: api
+        run: |
+          npm install
+          npm run build
+      - name: Sign in to Azure with GitHub OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy staging Function App
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ vars.STAFFPAY_STAGING_FUNCTION_APP }}
+          package: './api'
+          respect-funcignore: true

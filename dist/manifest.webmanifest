@@ -1,0 +1,11 @@
+{
+  "name": "StaffPay Employee Payroll",
+  "short_name": "StaffPay",
+  "description": "Employee attendance and payroll manager",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f6fa",
+  "theme_color": "#101b2d",
+  "icons": []
+}

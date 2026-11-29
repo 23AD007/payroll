@@ -1,0 +1,13 @@
+node_modules/
+api/node_modules/
+api/dist/
+api/local.settings.json
+.env
+.env.*
+!.env.example
+migration-input/*.json
+!migration-input/.gitkeep
+.DS_Store
+.vscode/
+coverage/
+*.log

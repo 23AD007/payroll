@@ -1,0 +1,39 @@
+name: Deploy StaffPay staging web
+
+on:
+  push:
+    branches: [staging]
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'staticwebapp.config.json'
+      - 'package.json'
+      - 'vite.config.ts'
+      - '.github/workflows/deploy-staging-web.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install frontend dependencies
+        run: npm install
+      - name: Build StaffPay frontend
+        run: npm run build
+      - name: Deploy to Azure Static Web Apps staging
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_STAGING_TOKEN }}
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          action: upload
+          app_location: '/'
+          api_location: '' # API is a separately deployed, linked Azure Functions app.
+          output_location: 'dist'

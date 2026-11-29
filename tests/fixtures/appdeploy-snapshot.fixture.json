@@ -1,0 +1,81 @@
+{
+  "exportedAt": "2026-11-11T00:00:00.000Z",
+  "employees": [
+    {
+      "id": "emp_legacy_1",
+      "employeeCode": "EMP001",
+      "name": "Sample Employee",
+      "department": "Operations",
+      "active": true,
+      "bankDetails": null
+    }
+  ],
+  "rates": [
+    {
+      "id": "rate_legacy_1",
+      "workTypeId": "work_legacy_1",
+      "name": "Packing",
+      "amount": 500,
+      "unit": "shift",
+      "effectiveFrom": "2026-01-01"
+    }
+  ],
+  "attendance": [
+    {
+      "id": "att_legacy_1",
+      "employeeId": "emp_legacy_1",
+      "date": "2026-11-10",
+      "status": "Present",
+      "total": 500,
+      "workItems": [
+        {
+          "rateId": "rate_legacy_1",
+          "workTypeId": "work_legacy_1",
+          "name": "Packing",
+          "amount": 500,
+          "unit": "shift",
+          "quantity": 1,
+          "subtotal": 500
+        }
+      ]
+    }
+  ],
+  "production": [
+    {
+      "id": "prod_legacy_1",
+      "date": "2026-11-10",
+      "itemName": "Carton",
+      "unit": "piece",
+      "quantity": 40
+    }
+  ],
+  "imports": [
+    {
+      "id": "batch_legacy_1",
+      "fileName": "history.xlsx",
+      "rowCount": 1,
+      "status": "IMPORTED_FOR_REVIEW"
+    }
+  ],
+  "historicalRecords": [
+    {
+      "id": "hist_legacy_1",
+      "importBatchId": "batch_legacy_1",
+      "sourceFile": "history.xlsx",
+      "sheetName": "Sheet1",
+      "rowNumber": 2,
+      "rawData": {
+        "Employee ID": "EMP001"
+      },
+      "normalizedData": {
+        "employeeCode": "EMP001"
+      },
+      "dataStatus": "INCOMPLETE",
+      "missingFields": [
+        "date"
+      ],
+      "employeeId": "emp_legacy_1",
+      "attendanceDate": null
+    }
+  ]
+}
