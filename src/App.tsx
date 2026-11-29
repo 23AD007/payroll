@@ -1,3 +1,4 @@
+import { downloadCsv } from './lib/csv';
 import { AttendanceCorrection } from './pages/AttendanceCorrection';
 import { EmployeeEditor } from './pages/EmployeeEditor';
 import { AttendanceReport } from './pages/AttendanceReport';
@@ -36,6 +37,8 @@ type Employee = {
   bankDetails?: BankDetails | null;
 };
 type Rate = {
+  active?: boolean;
+  workTypeActive?: boolean;
   id: string;
   workTypeId?: string;
   name: string;
@@ -219,7 +222,7 @@ export default function App() {
     const ratesForDate = data.rates.filter(rate => {
       const start = rate.effectiveFrom || '0000-01-01';
       const end = rate.effectiveTo || '9999-12-31';
-      return start <= attendanceDate && end >= attendanceDate;
+      return rate.active !== false && rate.workTypeActive !== false && start <= attendanceDate && end >= attendanceDate;
     });
     const latestByWorkType = new Map<string, Rate>();
     for (const rate of ratesForDate) {
@@ -437,15 +440,7 @@ export default function App() {
           String(line.subtotal), String(entry.total)]);
       }
     }
-    const csv = rows.map(row => row.map(value =>
-      '"' + (/^[=+\-@\t\r\n]/.test(value) ? "'" + value : value).replace(/"/g, '""') + '"'
-    ).join(',')).join('\n');
-    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = 'staffpay-payroll-history.csv';
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadCsv('staffpay-payroll-history.csv', rows);
   }
 
   if (authLoading) {
@@ -682,7 +677,7 @@ export default function App() {
               {editingEmployee && <EmployeeEditor key={editingEmployee.id} employee={editingEmployee} busy={busy} save={runAction} close={() => setEditingEmployee(null)} />}
               {correctingAttendance && <AttendanceCorrection key={correctingAttendance.id} entry={correctingAttendance} workplaces={data.workplaces} save={runAction} close={() => setCorrectingAttendance(null)} busy={busy} />}
               {tab === 'report' && <AttendanceReport employees={data.employees} workplaces={data.workplaces} today={today} />}
-              {tab === 'profile' && <AttendanceReport employees={data.employees} workplaces={data.workplaces} today={today} employeeId={profileId} />}
+              {tab === 'profile' && <AttendanceReport employees={data.employees} workplaces={data.workplaces} today={today} employeeId={profileId} details={data.attendance} canExport={canViewBankDetails} />}
 
               {tab === 'workplaces' && <WorkplacesPage workplaces={data.workplaces} editable={canManageEmployees} busy={busy} save={runAction} />}
 
@@ -715,13 +710,14 @@ export default function App() {
                       {data.rates.slice().sort((a, b) => a.name.localeCompare(b.name) || (b.effectiveFrom || '').localeCompare(a.effectiveFrom || '')).map(rate => (
                         <div className="rate-row" key={rate.id}>
                           <span className="rate-icon"><Activity size={17} /></span>
-                          <span className="rate-name"><b>{rate.name}</b><small>{rate.effectiveFrom || 'Legacy rate'} · {rate.unit}</small></span>
+                          <span className="rate-name"><b>{rate.name}</b><small>{rate.effectiveFrom || 'Legacy rate'} · {rate.unit}{rate.active === false ? ' · Inactive' : ''}</small></span>
                           <strong>{money(rate.amount)}</strong>
-                          {canManageRates && <button className="icon-action danger" title="Remove rate" onClick={() => {
-                            if (confirm('Remove this rate? Historical attendance retains its stored rate.')) {
-                              void runAction(() => api.delete('/api/rates/' + encodeURIComponent(rate.id)), 'Rate removed.');
+                          {canManageRates && <button type="button" className="btn secondary" disabled={busy} onClick={() => {
+                            const active = rate.active === false;
+                            if (confirm(active ? 'Activate this rate?' : 'Deactivate this rate?')) {
+                              void runAction(() => api.put('/api/rates/' + encodeURIComponent(rate.id), { active }), 'Rate updated.');
                             }
-                          }}><Trash2 size={15} /></button>}
+                          }}>{rate.active === false ? 'Activate' : 'Deactivate'}</button>}
                         </div>
                       ))}
                       {data.rates.length === 0 && <Blank title="No rates configured" text="Add the first work type and payment rate." />}
@@ -748,7 +744,7 @@ export default function App() {
                   </div>
                   <div className="panel">
                     <PanelTitle title="Saved attendance and payroll" subtitle={filteredHistory.length + ' entries'}
-                      action={<button className="btn secondary" onClick={exportPayroll}><ArrowDownToLine size={15} /> Export CSV</button>} />
+                      action={canViewBankDetails && <button className="btn secondary" onClick={exportPayroll}><ArrowDownToLine size={15} /> Export CSV</button>} />
                     <div className="search-field"><Search size={16} /><input value={historySearch} onChange={event => setHistorySearch(event.target.value)} placeholder="Filter employee, ID or date" /></div>
                     <div className="scroll-table"><table><thead><tr><th>Date</th><th>Employee</th><th>Attendance</th><th>Workplace</th><th>Work performed</th><th className="right">Pay</th></tr></thead>
                       <tbody>{filteredHistory.map(entry => {

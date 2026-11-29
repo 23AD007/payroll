@@ -12,6 +12,11 @@ The existing same-origin /api surface remains the website entry point. Android u
 | PUT /api/workplaces/{id} | ADMIN | name and active |
 | DELETE /api/workplaces/{id} | ADMIN | Soft deactivation |
 | GET /api/rates | ADMIN, MANAGER, PAYROLL, VIEWER | date in YYYY-MM-DD, returns effective active rates |
+| POST /api/rates | ADMIN | name, decimal-string amount, unit and effectiveFrom |
+| PUT /api/rates/{id} | ADMIN | active. Activation rejects overlapping effective windows |
+| GET /api/work-types | ADMIN, MANAGER, PAYROLL, VIEWER | Lists work types available to the caller |
+| POST /api/work-types | ADMIN | name |
+| PUT /api/work-types/{id} | ADMIN | name and active |
 | POST /api/attendance | ADMIN, MANAGER, PAYROLL | employeeId, date, status, workplaceId where required, workItems with rateId and decimal quantity, notes and optional requestId |
 | PUT /api/attendance/{id} | ADMIN, MANAGER | reason, notes, optional replacement workplaceId |
 | GET /api/dashboard | ADMIN, MANAGER, PAYROLL, VIEWER | from, to, optional employeeId, workplaceId and status |

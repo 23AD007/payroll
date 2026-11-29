@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { downloadCsv } from '../lib/csv';
 import { api } from '../lib/api';
 import type { Workplace } from './WorkplacesPage';
 
@@ -7,7 +8,7 @@ type Employee = {
   bankDetails?: { bankName?: string; accountNumberLast4?: string } | null;
 };
 type Row = {
-  date: string; employeeId: string; employeeName: string; workplaceName: string | null;
+  id: string; date: string; employeeId: string; employeeName: string; workplaceName: string | null;
   status: string; total: string; paid: string; outstanding: string; paymentStatus: string;
 };
 type Report = {
@@ -17,8 +18,10 @@ type Report = {
 
 const statuses = ['Present', 'Half day', 'Absent', 'Paid leave', 'Unpaid leave'];
 
-export function AttendanceReport({ employees, workplaces, today, employeeId }: {
-  employees: Employee[]; workplaces: Workplace[]; today: string; employeeId?: string;
+type Details = { id: string; workItems: { name: string; amount: number; quantity: number; unit: string }[] };
+
+export function AttendanceReport({ employees, workplaces, today, employeeId, details = [], canExport = false }: {
+  employees: Employee[]; workplaces: Workplace[]; today: string; employeeId?: string; details?: Details[]; canExport?: boolean;
 }) {
   const [from, setFrom] = useState(today.slice(0, 7) + '-01');
   const [to, setTo] = useState(today);
@@ -72,6 +75,10 @@ export function AttendanceReport({ employees, workplaces, today, employeeId }: {
     const total = trend.get(key) ?? { entries: 0, cents: BigInt(0) };
     trend.set(key, { entries: total.entries + 1, cents: total.cents + BigInt(row.total.replace('.', '')) });
   }
+  const detailsById = new Map(details.map(entry => [entry.id, entry.workItems]));
+  function workSummary(id: string) {
+    return (detailsById.get(id) ?? []).map(item => item.name + ' × ' + item.quantity + ' @ ₹' + item.amount + ' / ' + item.unit).join(', ');
+  }
   const recentLocation = [...(report?.rows ?? [])].reverse().find(row => row.workplaceName);
   return <section>
     <h1>{employee?.name ?? 'Progress dashboard'}</h1>
@@ -99,6 +106,10 @@ export function AttendanceReport({ employees, workplaces, today, employeeId }: {
     {!report && !error && <p role="status">Loading attendance report…</p>}
     {report && <div className="panel">
       <h2>Selected period</h2>
+      {canExport && <button className="btn secondary" type="button" onClick={() => downloadCsv("staffpay-employee-payroll.csv", [
+        ["Date", "Employee", "Workplace", "Attendance", "Work performed", "Calculated", "Paid", "Outstanding", "Payment status"],
+        ...report.rows.map(row => [row.date, row.employeeName, row.workplaceName ?? "", row.status, workSummary(row.id), row.total, row.paid, row.outstanding, row.paymentStatus]),
+      ])}>Export payroll CSV</button>}
       {!employeeId && <p>Active employees · {report.activeEmployees}</p>}
       <p>Calculated ₹{report.totals.total} · Paid ₹{report.totals.paid} · Outstanding ₹{report.totals.outstanding}</p>
       <ul>{statuses.map(value => <li key={value}>{value} · {report.rows.filter(row => row.status === value).length}</li>)}</ul>
@@ -111,9 +122,9 @@ export function AttendanceReport({ employees, workplaces, today, employeeId }: {
         <tbody>{Array.from(trend, ([label, values]) => <tr key={label}><td>{label}</td><td>{values.entries}</td><td>₹{String(values.cents / BigInt(100))}.{String(values.cents % BigInt(100)).padStart(2, '0')}</td></tr>)}</tbody>
       </table></div>
       <div className="scroll-table"><table><thead><tr>
-        <th>Date</th><th>Employee</th><th>Workplace</th><th>Status</th><th>Calculated</th><th>Paid</th><th>Outstanding</th><th>Payment status</th>
+        <th>Date</th><th>Employee</th><th>Workplace</th><th>Status</th>{employeeId && <th>Work performed</th>}<th>Calculated</th><th>Paid</th><th>Outstanding</th><th>Payment status</th>
       </tr></thead><tbody>{report.rows.map(row => <tr key={row.date + row.employeeId}>
-        <td>{row.date}</td><td>{row.employeeName}</td><td>{row.workplaceName || '—'}</td><td>{row.status}</td>
+        <td>{row.date}</td><td>{row.employeeName}</td><td>{row.workplaceName || '—'}</td><td>{row.status}</td>{employeeId && <td>{workSummary(row.id) || "—"}</td>}
         <td>{row.total}</td><td>{row.paid}</td><td>{row.outstanding}</td><td>{row.paymentStatus}</td>
       </tr>)}</tbody></table></div>
       {report.rows.length === 0 && <p>No attendance matches these filters.</p>}

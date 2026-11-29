@@ -186,7 +186,7 @@ async function getSnapshot(user: AuthUser) {
     db.request().query(`SELECT e.EmployeeId AS id, e.EmployeeCode AS employeeCode, e.FullName AS name, e.Department AS department, e.IsActive AS active, m.Barcode AS barcode,
       ${user.role === 'ADMIN' || user.role === 'PAYROLL' ? `b.AccountHolderName, b.BankName, b.AccountNumberLast4, b.IFSCCode, b.BranchName, b.UpiId` : `CAST(NULL AS nvarchar(100)) AS AccountHolderName, CAST(NULL AS nvarchar(100)) AS BankName, CAST(NULL AS char(4)) AS AccountNumberLast4, CAST(NULL AS nvarchar(11)) AS IFSCCode, CAST(NULL AS nvarchar(100)) AS BranchName, CAST(NULL AS nvarchar(100)) AS UpiId`}
       FROM StaffPay.Employees e LEFT JOIN StaffPay.EmployeeBankDetails b ON b.EmployeeId=e.EmployeeId LEFT JOIN StaffPay.EmployeeBarcodeMappings m ON m.EmployeeId=e.EmployeeId ORDER BY e.FullName`),
-    db.request().query(`SELECT r.WorkRateId AS id, r.WorkTypeId AS workTypeId, w.Name AS name, r.RateAmount AS amount, r.Unit AS unit, CONVERT(char(10),r.EffectiveFrom,23) AS effectiveFrom, CONVERT(char(10),r.EffectiveTo,23) AS effectiveTo FROM StaffPay.WorkRates r JOIN StaffPay.WorkTypes w ON w.WorkTypeId=r.WorkTypeId WHERE r.IsActive=1 AND w.IsActive=1 ORDER BY w.Name,r.EffectiveFrom DESC`),
+    db.request().input('all', sql.Bit, user.role === 'ADMIN').query(`SELECT r.WorkRateId AS id, r.WorkTypeId AS workTypeId, w.Name AS name, r.RateAmount AS amount, r.Unit AS unit,r.IsActive AS active,w.IsActive AS workTypeActive, CONVERT(char(10),r.EffectiveFrom,23) AS effectiveFrom, CONVERT(char(10),r.EffectiveTo,23) AS effectiveTo FROM StaffPay.WorkRates r JOIN StaffPay.WorkTypes w ON w.WorkTypeId=r.WorkTypeId WHERE @all=1 OR (r.IsActive=1 AND w.IsActive=1) ORDER BY w.Name,r.EffectiveFrom DESC`),
     db.request().query(`SELECT AttendanceId AS id, EmployeeId AS employeeId, CONVERT(char(10),AttendanceDate,23) AS date, Status AS status, TotalAmount AS total, Notes AS notes, CreatedAtUtc AS createdAt, WorkLocationId AS workplaceId, WorkLocationNameSnapshot AS workplaceName FROM StaffPay.Attendance ORDER BY AttendanceDate DESC`),
     db.request().query(`SELECT AttendanceWorkItemId AS id, AttendanceId AS attendanceId, WorkRateId AS rateId, WorkTypeId AS workTypeId, WorkTypeNameSnapshot AS name, RateAtTime AS amount, UnitAtTime AS unit, Quantity AS quantity, LineAmount AS subtotal FROM StaffPay.AttendanceWorkItems`),
     db.request().query('SELECT WorkLocationId AS id, Name AS name, IsActive AS active FROM StaffPay.WorkLocations ORDER BY Name'),
@@ -972,19 +972,30 @@ async function dispatch(request: HttpRequest, context: InvocationContext): Promi
     return isResponse(auth) ? auth : addRate(body, auth);
   }
   const rateMatch = path.match(/^rates\/([^/]+)$/);
-  if (rateMatch && method === 'DELETE') {
+  if (rateMatch && ['PUT','DELETE'].includes(method)) {
     const auth = await authorize(request, ['ADMIN']);
     if (isResponse(auth)) return auth;
-    const rateId = dbGuid(rateMatch[1]);
-    if (!rateId) return fail(400, 'Invalid rate ID.');
-    const db = await pool(); const q = db.request(); q.input('id', sql.UniqueIdentifier, rateId);
-
-    // Soft-deactivate without rewriting the historical effective-date interval.
-    // This also works for future-dated rates where today's date precedes EffectiveFrom.
-    const result = await q.query(`UPDATE StaffPay.WorkRates SET IsActive=0 WHERE WorkRateId=@id`);
-    if (!result.rowsAffected[0]) return fail(404, 'Work rate not found.');
-    await audit(auth, 'WORK_RATE_DEACTIVATE', 'WorkRate', rateId);
-    return json(200, { success: true });
+    const id = dbGuid(rateMatch[1]);
+    const active = method === 'PUT' && body.active === true;
+    if (!id || (method === 'PUT' && typeof body.active !== 'boolean')) return fail(400, 'Invalid rate details.');
+    const tx = new sql.Transaction(await pool());
+    await tx.begin();
+    try {
+      const q = new sql.Request(tx).input('id', sql.UniqueIdentifier, id).input('active', sql.Bit, active);
+      const type = await q.query('SELECT w.WorkTypeId FROM StaffPay.WorkTypes w WITH (UPDLOCK,HOLDLOCK) WHERE w.WorkTypeId=(SELECT WorkTypeId FROM StaffPay.WorkRates WHERE WorkRateId=@id)');
+      if (!type.recordset.length) { await tx.rollback(); return fail(404, 'Work rate not found.'); }
+      if (active) {
+        const overlap = await q.query('SELECT TOP(1) r.WorkRateId FROM StaffPay.WorkRates a JOIN StaffPay.WorkRates r ON r.WorkTypeId=a.WorkTypeId AND r.WorkRateId<>a.WorkRateId WHERE a.WorkRateId=@id AND r.IsActive=1 AND (r.EffectiveTo IS NULL OR r.EffectiveTo>=a.EffectiveFrom) AND (a.EffectiveTo IS NULL OR a.EffectiveTo>=r.EffectiveFrom)');
+        if (overlap.recordset.length) { await tx.rollback(); return fail(409, 'The rate overlaps another active rate.'); }
+      }
+      await q.query('UPDATE StaffPay.WorkRates SET IsActive=@active WHERE WorkRateId=@id');
+      await audit(auth, active ? 'WORK_RATE_ACTIVATE' : 'WORK_RATE_DEACTIVATE', 'WorkRate', id, undefined, tx);
+      await tx.commit();
+      return json(200, { id, active });
+    } catch (error) {
+      await tx.rollback();
+      throw error;
+    }
   }
 
   if (path === 'attendance' && method === 'POST') {
